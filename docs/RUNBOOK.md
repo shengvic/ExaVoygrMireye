@@ -3,32 +3,45 @@
 ## Requirements
 
 One Linux host with Docker, 4 vCPU, 8 GB RAM, 20 GB disk, ports 80 and 443 open, and a domain whose A record points to it.
-Building the dataset needs about 10 GB of free RAM and can be done on any machine.
+Building the dataset runs within a 6 GB memory limit and takes about 10 minutes. It can also be done on another machine.
 
-## Build the data
+## First deploy
 
-```bash
-python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python -m pipeline.refresh
-```
-
-`refresh` finds the two latest Overture releases, extracts them, builds `data/next/places.db`, and runs the accuracy
-evals against it. It also builds the site layers. It only replaces the live files in `data/` if the evals pass. The previous dataset is kept in `data/previous/`.
-Overture publishes monthly and removes old releases after about two months, so run this every month and keep `data/raw`.
-
-## Deploy
+On the server, with Docker and its compose plugin installed and the domain already pointing at it:
 
 ```bash
-TOADO_DOMAIN=api.example.com docker compose -f deploy/compose.yml up -d --build
+git clone https://github.com/shengvic/ExaVoygrMireye.git toado && cd toado
 ```
 
-Caddy obtains the HTTPS certificate. Then check it:
+```bash
+echo "TOADO_DOMAIN=api.example.com" > deploy/.env
+```
+
+```bash
+docker compose -f deploy/compose.yml run --rm data
+```
+
+```bash
+docker compose -f deploy/compose.yml up -d --build
+```
+
+Caddy obtains the HTTPS certificate. Then open `https://api.example.com/healthz`, or run every check from any machine with
+the repository and `requirements-dev.txt` installed:
 
 ```bash
 .venv/bin/python -m evals.smoke https://api.example.com
 ```
 
-## Release new data
+To deploy new code, `git pull` and run the `up` command again.
+
+## Refresh the data
+
+The `run --rm data` command above runs `pipeline.refresh`: it finds the two latest Overture releases, extracts them, builds the
+places and site layers in `data/next/`, and runs the evals. It only replaces the live files in `data/` if the evals pass. The
+previous dataset is kept in `data/previous/`. Overture publishes monthly and removes old releases after about two months, so run
+this every month and keep `data/raw`. Restart `api` afterwards. It can also be run without Docker, as in the README.
+
+## Copy data built elsewhere
 
 Copy `places.db`, `places.points.npy`, `site.db`, `site.elev.npy` and `site.cover.npy` to the data directory under temporary names, rename them into place, then
 restart. The process maps the file into memory, so never write into the live file.

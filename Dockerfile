@@ -10,4 +10,4 @@ RUN useradd -r -u 10001 toado && mkdir -p /data /state && chown toado /state
 USER toado
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s CMD python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=4)"
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port 8080 --workers ${WORKERS:-4} --proxy-headers --forwarded-allow-ips ${TRUSTED_PROXIES:-127.0.0.1} --no-access-log --no-server-header"]
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port 8080 --workers ${WORKERS:-4} --proxy-headers --forwarded-allow-ips \"${TRUSTED_PROXIES:-127.0.0.1}\" --no-access-log --no-server-header"]

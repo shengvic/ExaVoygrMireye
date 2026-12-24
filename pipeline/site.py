@@ -154,26 +154,34 @@ def build(release, bbox, raw: Path, out: Path):
     log(f"elevation from {len(want)} tiles")
 
     # Land cover. Pixel centres sit on the grid points, as in the elevation tiles.
-    t = layer(release, "land_cover", ["geometry", "subtype", "cartography"], zb)
-    t = t.filter(ds.field("cartography", "max_zoom") == 15)
-    geo = shapely.from_wkb(t["geometry"].to_numpy(zero_copy_only=False))
-    code = np.array([COVER.index(x) for x in t["subtype"].to_pylist()], np.uint8)
-    keep = shapely.intersects(zone, geo)
-    geo, code = geo[keep], code[keep]
-    order = np.argsort(-shapely.area(geo))                 # small patches drawn last win over large ones
-    geo, code = geo[order], code[order]
-    tree, cover = shapely.STRtree(geo), np.zeros((rows, cols), np.uint8)
+    # One band of latitude at a time: the whole country at once needs several gigabytes.
+    cover, seen = np.zeros((rows, cols), np.uint8), 0
+    f = ds.field
+    d = ds.dataset(f"{BUCKET}/{release}/theme=base/type=land_cover/", filesystem=s3(), format="parquet")
 
-    def burn(q):
-        la, lo = q
+    def burn(la, lo, tree, geo, code):
         idx = np.sort(tree.query(box(lo - 0.01, la - 0.01, lo + 1.01, la + 1.01)))
         if len(idx):
             a = rasterio.features.rasterize(zip(geo[idx], code[idx].tolist()), (RES, RES), transform=from_origin(lo - 0.5 / RES, la + 1 + 0.5 / RES, 1 / RES, 1 / RES), dtype="uint8")
             r, c = (top - la - 1) * RES, (lo - left) * RES
             cover[r:r + RES, c:c + RES] = a
-    with ThreadPoolExecutor(4) as ex:
-        list(ex.map(burn, want))
-    log(f"land cover from {len(geo):,} shapes")
+
+    for la in sorted({q[0] for q in want}):
+        t = d.to_table(columns=["geometry", "subtype", "cartography"],
+                       filter=bbox_filter(zb) & (f("bbox", "ymin") <= la + 1.01) & (f("bbox", "ymax") >= la - 0.01))
+        t = t.filter(f("cartography", "max_zoom") == 15)
+        geo = shapely.from_wkb(t["geometry"].to_numpy(zero_copy_only=False))
+        code = np.array([COVER.index(x) for x in t["subtype"].to_pylist()], np.uint8)
+        keep = shapely.intersects(zone, geo)
+        geo, code = geo[keep], code[keep]
+        order = np.argsort(-shapely.area(geo), kind="stable")      # small patches drawn last win over large ones
+        geo, code = geo[order], code[order]
+        tree = shapely.STRtree(geo)
+        with ThreadPoolExecutor(4) as ex:
+            list(ex.map(lambda q: burn(*q, tree, geo, code), [q for q in want if q[0] == la]))
+        seen += len(geo)
+        del t, geo, code, tree
+    log(f"land cover from {seen:,} shapes, counting those in two bands twice")
     cover_as_of = "2021"
 
     for k, v in {"release": release, "top": top, "left": left, "res": RES, "cover_classes": json.dumps(COVER), "cover_as_of": cover_as_of, **{f"count_{k}": v for k, v in counts.items()}}.items():

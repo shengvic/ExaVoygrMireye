@@ -23,6 +23,15 @@ services:
     volumes: [caddy:/data]
     depends_on:
       api: {condition: service_healthy}
+  # Builds or refreshes the dataset: docker compose -f deploy/compose.yml run --rm data
+  data:
+    image: python:3.13
+    profiles: [build]
+    working_dir: /srv
+    volumes:
+      - ..:/srv
+      - ${TOADO_DATA_DIR:-../data}:/srv/data
+    command: sh -c "pip install -q --root-user-action=ignore -r requirements-dev.txt && python -m pipeline.refresh"
 volumes:
   state:
   caddy:

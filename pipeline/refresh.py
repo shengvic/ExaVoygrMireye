@@ -1,14 +1,14 @@
 """Monthly refresh: extract the latest releases, build, evaluate, and swap only if the evals pass."""
 import re
 import shutil
+import subprocess
 import sys
 import urllib.request
 from pathlib import Path
 
 from evals import accuracy, intents
 from evals import site as site_eval
-from pipeline import build, extract
-from pipeline import site as site_build
+from pipeline import extract
 
 DATA = Path("data")
 
@@ -27,8 +27,9 @@ def main():
             extract.run(rel, "VN", what, DATA / "raw")
     nxt = DATA / "next"
     nxt.mkdir(exist_ok=True)
-    build.build(new, old, DATA / "raw", nxt / "places.db", 1)
-    site_build.build(new, extract.BBOX["VN"], DATA / "raw", nxt / "site")
+    # Each step runs in its own process so its memory is returned before the next one starts.
+    subprocess.run([sys.executable, "-m", "pipeline.build", "--new", new, "--old", old, "--out", str(nxt / "places.db")], check=True)
+    subprocess.run([sys.executable, "-m", "pipeline.site", "--release", new, "--out", str(nxt / "site")], check=True)
     from app.engine import Engine
     e = Engine(nxt / "places.db")
     share = sum(not intents.check(e, c)[0] for c in intents.CASES) / len(intents.CASES)

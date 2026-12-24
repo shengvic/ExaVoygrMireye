@@ -3,6 +3,7 @@
 Usage: python -m pipeline.build --new 2026-12-16.0 --old 2026-11-18.0 [--sample 0.02]
 """
 import argparse
+import array
 import collections
 import json
 import sqlite3
@@ -154,18 +155,11 @@ def build(new, old, raw: Path, out: Path, sample):
     wn, rn = bounds.assign(xn, yn)
     log(f"boundary join: ward for {sum(w is not None for w in wn):,}, province for {sum(r is not None for r in rn):,}")
 
-    old_ids = set(to["id"].to_pylist())
-    new_ids = set(tn["id"].to_pylist())
-    gone = to.filter(pa.array([i not in new_ids for i in to["id"].to_pylist()]))
-    kept = to.filter(pa.array([i in new_ids for i in to["id"].to_pylist()])).select(
-        ["id", "names", "phones", "websites", "operating_status", "bbox"])
-    kx, ky = centers(kept)
-    before = {}
-    for (i, nm, ph, web, st), x, y in zip(zip(kept["id"].to_pylist(), pc.struct_field(kept["names"], "primary").to_pylist(),
-                                              kept["phones"].to_pylist(), kept["websites"].to_pylist(),
-                                              kept["operating_status"].to_pylist()), kx, ky):
-        before[i] = (nm.strip(), ph or [], web or [], st, float(y), float(x))
-    del kept
+    # Position of each new place in the old release, or -1. Old values are read in batches: as Python objects they need gigabytes.
+    was = pc.fill_null(pc.index_in(tn["id"], value_set=to["id"].combine_chunks()), -1).to_numpy()
+    gone = to.filter(pc.invert(pc.is_in(to["id"], value_set=tn["id"].combine_chunks())))
+    ox, oy = centers(to)
+    to = to.select(["names", "phones", "websites", "operating_status"]).combine_chunks()
     gx, gy = centers(gone)
     gw, gr = bounds.assign(gx, gy)
     gone_rec, by_name = [], collections.defaultdict(list)
@@ -173,22 +167,33 @@ def build(new, old, raw: Path, out: Path, sample):
         p = record(r, x, y, w, g, bounds.prov_name)
         by_name[T.fold_name(p["name"])].append(len(gone_rec))
         gone_rec.append(p)
+    del gone
+    pa.default_memory_pool().release_unused()
     log(f"dropped from latest release: {len(gone_rec):,}")
 
     tmp = out.with_suffix(".building")
     tmp.unlink(missing_ok=True)
     db = sqlite3.connect(tmp)
     db.executescript(SCHEMA)
-    changes, reissued = [], set()
-    cats, areas = collections.Counter(), collections.defaultdict(list)
+    n_changes, reissued = 0, set()
+    cats, areas = collections.Counter(), collections.defaultdict(lambda: (array.array("d"), array.array("d")))
     cat_path = {}
 
     def change(kind, p, b=None, a=None):
-        changes.append((kind, p["id"], p["name"], p["category"], p["lat"], p["lng"], p["ward"], p["province"], J(b), J(a)))
+        nonlocal n_changes
+        n_changes += 1
+        db.execute("INSERT INTO changes(type,id,name,category,lat,lng,ward,province,before,after) VALUES(?,?,?,?,?,?,?,?,?,?)", (
+            kind, p["id"], p["name"], p["category"], p["lat"], p["lng"], p["ward"], p["province"], J(b), J(a)))
 
-    n = 0
-    for start in range(0, tn.num_rows, 50000):
-        for r in tn.slice(start, 50000).to_pylist():
+    def spot(key, p):
+        la, lo = areas[key]
+        la.append(p["lat"])
+        lo.append(p["lng"])
+
+    n, step = 0, 20000
+    for start in range(0, tn.num_rows, step):
+        prev = to.take(pa.array(np.maximum(was[start:start + step], 0))).to_pylist()
+        for r, w, b in zip(tn.slice(start, step).to_pylist(), was[start:start + step], prev):
             p = record(r, xn[n], yn[n], wn[n], rn[n], bounds.prov_name)
             n += 1
             insert(db, n, p, 0)
@@ -197,11 +202,11 @@ def build(new, old, raw: Path, out: Path, sample):
                 cat_path[p["category"]] = " ".join(p["path"])
             if p["region"]:
                 if p["ward"]:
-                    areas[("ward", p["ward"], p["region"])].append((p["lat"], p["lng"]))
+                    spot(("ward", p["ward"], p["region"]), p)
                 if p["locality"]:
-                    areas[("locality", p["locality"], p["region"])].append((p["lat"], p["lng"]))
-                areas[("province", p["province"], p["region"])].append((p["lat"], p["lng"]))
-            if p["id"] not in old_ids:
+                    spot(("locality", p["locality"], p["region"]), p)
+                spot(("province", p["province"], p["region"]), p)
+            if w < 0:
                 # The source sometimes re-issues the same place under a new ID; that is not an opening.
                 for gi in by_name.get(T.fold_name(p["name"]), ()):
                     g = gone_rec[gi]
@@ -213,7 +218,8 @@ def build(new, old, raw: Path, out: Path, sample):
                 else:
                     change("added", p)
                 continue
-            nm, ph, web, st, la, lo = before[p["id"]]
+            nm, ph, web, st = b["names"]["primary"].strip(), b["phones"] or [], b["websites"] or [], b["operating_status"]
+            la, lo = float(oy[w]), float(ox[w])
             moved = T.distance_m(la, lo, p["lat"], p["lng"])
             if moved > 50:
                 change("moved", p, {"lat": round(la, 6), "lng": round(lo, 6)}, {"lat": p["lat"], "lng": p["lng"], "meters": round(moved)})
@@ -232,20 +238,19 @@ def build(new, old, raw: Path, out: Path, sample):
             n += 1
             insert(db, n, p, 1)
             change("removed", p)
-    log(f"re-issued IDs linked: {len(reissued):,}; changes: {len(changes):,}")
-    db.executemany("INSERT INTO changes(type,id,name,category,lat,lng,ward,province,before,after) VALUES(?,?,?,?,?,?,?,?,?,?)", changes)
+    log(f"re-issued IDs linked: {len(reissued):,}; changes: {n_changes:,}")
     db.executemany("INSERT INTO categories VALUES(?,?,?)", [(c, cat_path[c], k) for c, k in cats.items()])
 
     min_places = 20 if sample == 1 else 1
-    for (kind, name, region), pts in areas.items():
-        if kind != "province" and len(pts) < (3 if kind == "ward" else min_places):
+    for (kind, name, region), (lats, lngs) in areas.items():
+        if kind != "province" and len(lats) < (3 if kind == "ward" else min_places):
             continue
-        la, lo = statistics.median(p[0] for p in pts), statistics.median(p[1] for p in pts)
-        d = sorted(T.distance_m(la, lo, *p) for p in pts[:5000])
+        la, lo = statistics.median(lats), statistics.median(lngs)
+        d = sorted(T.distance_m(la, lo, *p) for p in zip(lats[:5000], lngs[:5000]))
         tag = {"province": "pv" + T.slug(region)}.get(kind) or ("wd" if kind == "ward" else "lc") + T.slug(name) + T.slug(region)
         db.execute("INSERT INTO areas VALUES(?,?,?,?,?,?,?,?,?)", (
             T.fold_address(name), name, kind, bounds.prov_name.get(region), tag, round(la, 5), round(lo, 5),
-            round(d[int(len(d) * 0.9)]), len(pts)))
+            round(d[int(len(d) * 0.9)]), len(lats)))
     log("indexing")
     db.executescript("""
       CREATE UNIQUE INDEX places_id ON places(id);
