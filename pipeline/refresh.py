@@ -8,7 +8,6 @@ from pathlib import Path
 
 from evals import accuracy, intents
 from evals import site as site_eval
-from pipeline import extract
 
 DATA = Path("data")
 
@@ -18,18 +17,22 @@ def releases():
     return sorted(set(re.findall(r"release/(\d{4}-\d\d-\d\d\.\d+)/", urllib.request.urlopen(u, timeout=60).read().decode())))
 
 
+def step(name, *args):
+    """Run each step in its own process so its memory is returned before the next one starts."""
+    subprocess.run([sys.executable, "-m", f"pipeline.{name}", *args], check=True)
+
+
 def main():
     have = {re.search(r"\d{4}-\d\d-\d\d\.\d+", p.name).group() for p in (DATA / "raw").glob("places-VN-*.parquet")}
     old, new = sorted(set(releases()) | have)[-2:]
     print(f"{old} -> {new}")
     for rel, what in ((old, "places"), (new, "places"), (new, "areas")):
         if not (DATA / f"raw/{what}-VN-{rel}.parquet").exists():
-            extract.run(rel, "VN", what, DATA / "raw")
+            step("extract", "--release", rel, "--what", what)
     nxt = DATA / "next"
     nxt.mkdir(exist_ok=True)
-    # Each step runs in its own process so its memory is returned before the next one starts.
-    subprocess.run([sys.executable, "-m", "pipeline.build", "--new", new, "--old", old, "--out", str(nxt / "places.db")], check=True)
-    subprocess.run([sys.executable, "-m", "pipeline.site", "--release", new, "--out", str(nxt / "site")], check=True)
+    step("build", "--new", new, "--old", old, "--out", str(nxt / "places.db"))
+    step("site", "--release", new, "--out", str(nxt / "site"))
     from app.engine import Engine
     e = Engine(nxt / "places.db")
     share = sum(not intents.check(e, c)[0] for c in intents.CASES) / len(intents.CASES)

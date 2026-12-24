@@ -147,19 +147,23 @@ def quality_order(t):
 
 def build(new, old, raw: Path, out: Path, sample):
     tn = load(raw / f"places-VN-{new}.parquet", sample)
-    to = load(raw / f"places-VN-{old}.parquet", sample)
     tn = tn.take(pa.array(quality_order(tn)))
-    log(f"loaded new={tn.num_rows:,} old={to.num_rows:,}")
+    free = pa.default_memory_pool().release_unused
+    free()
+    log(f"loaded new={tn.num_rows:,}")
     bounds = Boundaries(raw / f"areas-VN-{new}.parquet")
     xn, yn = centers(tn)
     wn, rn = bounds.assign(xn, yn)
     log(f"boundary join: ward for {sum(w is not None for w in wn):,}, province for {sum(r is not None for r in rn):,}")
 
+    to = load(raw / f"places-VN-{old}.parquet", sample)      # only now, to keep the peak low
+    log(f"loaded old={to.num_rows:,}")
     # Position of each new place in the old release, or -1. Old values are read in batches: as Python objects they need gigabytes.
     was = pc.fill_null(pc.index_in(tn["id"], value_set=to["id"].combine_chunks()), -1).to_numpy()
     gone = to.filter(pc.invert(pc.is_in(to["id"], value_set=tn["id"].combine_chunks())))
     ox, oy = centers(to)
     to = to.select(["names", "phones", "websites", "operating_status"]).combine_chunks()
+    free()
     gx, gy = centers(gone)
     gw, gr = bounds.assign(gx, gy)
     gone_rec, by_name = [], collections.defaultdict(list)
@@ -168,7 +172,7 @@ def build(new, old, raw: Path, out: Path, sample):
         by_name[T.fold_name(p["name"])].append(len(gone_rec))
         gone_rec.append(p)
     del gone
-    pa.default_memory_pool().release_unused()
+    free()
     log(f"dropped from latest release: {len(gone_rec):,}")
 
     tmp = out.with_suffix(".building")
