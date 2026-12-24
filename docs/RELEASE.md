@@ -11,7 +11,7 @@ and 16 GB RAM, with the load generator on the same machine.
 |---|---|---|---|
 | D1 | All Vietnam places loaded | Pass | 1,773,565 extracted, 1,773,565 loaded. The build stops if they differ |
 | D2 | ID, name, coordinates and dated source for every place | Pass | 0 missing. 1,254 places fall outside every ward polygon, 385 outside every province |
-| D3 | One-command data refresh | Pass | `pipeline.refresh` ran end to end in about 8 minutes: build, evals, swap |
+| D3 | One-command data refresh | Pass | From an empty clone, in Docker with a 6 GB memory limit: 7.5 minutes, peak 4.6 GB, evals passed, output identical to the earlier build |
 | A1 | F1 to F10 work on real data | Pass | `evals.smoke`, 17 of 17; browser run of all pages |
 | A2 | Search finds the right place, ≥ 90% | Pass | 400 lookups, two seeds. Accents dropped: 97.0% and 97.5%. Plus a typo: 93.2% and 93.8% |
 | A3 | Queries understood, ≥ 90% | Pass, with a caveat | 64 of 65. The 40 used for tuning: 100%. **25 unseen queries scored 88% on first run**, 96% after two fixes |
@@ -25,7 +25,7 @@ and 16 GB RAM, with the load generator on the same machine.
 | U1 | Pages work on phone and desktop | Pass | 1360 px and 390 px: no console errors, no sideways scroll. Chromium only |
 | U2, U3 | Playground without account; docs examples run | Pass | Browser run; automated test |
 | O1 | Container healthy, non-root | Pass | Health check green, user 10001, read-only file system, no capabilities |
-| O2 | Runbook | Mostly exercised | Refresh, data rollback, backup and restore were all run. The Caddy HTTPS setup was not: it needs a domain |
+| O2 | Runbook | Pass, except the public certificate | First deploy rehearsed from an empty clone with Caddy HTTPS on `localhost`: smoke 17 of 17. Data rollback, backup and restore were run on v1.0. Getting a public certificate needs a real domain |
 | O3 | Attribution shown | Pass | Footer and playground |
 | O4 | Public HTTPS deployment | **Not done** | No hosting account or domain available |
 
