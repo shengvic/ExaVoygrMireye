@@ -1,0 +1,90 @@
+# Runbook
+
+## Requirements
+
+One Linux host with Docker, 4 vCPU, 8 GB RAM, 20 GB disk, ports 80 and 443 open, and a domain whose A record points to it.
+Building the dataset needs about 10 GB of free RAM and can be done on any machine.
+
+## Build the data
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pipeline.refresh
+```
+
+`refresh` finds the two latest Overture releases, extracts them, builds `data/next/places.db`, and runs the accuracy
+evals against it. It also builds the site layers. It only replaces the live files in `data/` if the evals pass. The previous dataset is kept in `data/previous/`.
+Overture publishes monthly and removes old releases after about two months, so run this every month and keep `data/raw`.
+
+## Deploy
+
+```bash
+TOADO_DOMAIN=api.example.com docker compose -f deploy/compose.yml up -d --build
+```
+
+Caddy obtains the HTTPS certificate. Then check it:
+
+```bash
+.venv/bin/python -m evals.smoke https://api.example.com
+```
+
+## Release new data
+
+Copy `places.db`, `places.points.npy`, `site.db`, `site.elev.npy` and `site.cover.npy` to the data directory under temporary names, rename them into place, then
+restart. The process maps the file into memory, so never write into the live file.
+
+```bash
+docker compose -f deploy/compose.yml restart api
+```
+
+## Roll back
+
+- **Code:** check out the previous version and run the deploy command again.
+- **Data:** move the five files in `data/previous/` back to `data/` and restart `api`.
+
+## Back up
+
+Only `app.db` (keys, usage, jobs) is irreplaceable. This is safe while the service runs:
+
+```bash
+docker compose -f deploy/compose.yml exec api python -c "import sqlite3;sqlite3.connect('/state/app.db').execute(\"VACUUM INTO '/state/backup.db'\")"
+```
+
+Then copy `/state/backup.db` off the host and delete it. Restore by stopping `api`, putting the file at `/state/app.db`,
+removing `app.db-wal` and `app.db-shm`, and starting again.
+
+## Keys
+
+Revoke a key, or change its monthly credits, using its `key_id`:
+
+```bash
+docker compose -f deploy/compose.yml exec api python -c "from app.accounts import Accounts;Accounts('/state/app.db').revoke('key_...')"
+```
+
+```bash
+docker compose -f deploy/compose.yml exec api python -c "from app.accounts import Accounts;Accounts('/state/app.db').db.execute('UPDATE keys SET monthly=50000 WHERE id=?',('key_...',))"
+```
+
+## Watch
+
+- `GET /healthz` checks the dataset and the account database.
+- Logs carry request ID, method, path, status and duration. They never contain queries, keys or addresses.
+- Alert on any 5xx, on `/healthz` failing for 2 minutes, and on disk above 80%.
+
+| Symptom | Likely cause | Action |
+|---|---|---|
+| Every playground user gets 429 | Proxy address not trusted, so all visitors share one limit | Set `TRUSTED_PROXIES` |
+| 500 after a data release | `places.db` was overwritten in place | Restore, then rename into place and restart |
+| Slow requests just after a start on a new disk | Data files are still being read into memory | Wait; it ends once about 2 GB has been read |
+| Jobs stay `running` | Worker died; its lease lasts 60 s | Another worker resumes on its own. If not, restart |
+
+## Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TOADO_PLACES`, `TOADO_SITE` | `/data/places.db`, `/data/site` | Place dataset, and the path prefix of the site layers |
+| `WORKERS` | 4 | Server processes |
+| `TOADO_URL` | from request | Public address printed in llms.txt |
+| `TOADO_FREE_CREDITS` | 1000 | Monthly credits for new keys |
+| `TOADO_RATE`, `TOADO_BURST` | 5, 20 | Requests per second and burst for a key |
+| `TRUSTED_PROXIES` | 127.0.0.1 | Addresses allowed to set the client address |

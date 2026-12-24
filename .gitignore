@@ -1,0 +1,6 @@
+.venv/
+data/
+*.tar.gz
+__pycache__/
+.pytest_cache/
+.env

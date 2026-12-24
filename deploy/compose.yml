@@ -1,0 +1,28 @@
+# TOADO_DOMAIN=api.example.com docker compose -f deploy/compose.yml up -d --build
+services:
+  api:
+    build: ..
+    restart: unless-stopped
+    environment:
+      WORKERS: ${WORKERS:-4}
+      TOADO_URL: https://${TOADO_DOMAIN:?set TOADO_DOMAIN}
+      # Only Caddy can reach this container, so its forwarded client address is trusted.
+      TRUSTED_PROXIES: "*"
+    volumes:
+      - ${TOADO_DATA_DIR:-../data}:/data:ro
+      - state:/state
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+  web:
+    image: caddy:2
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${TOADO_DOMAIN} --to api:8080
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes: [caddy:/data]
+    depends_on:
+      api: {condition: service_healthy}
+volumes:
+  state:
+  caddy:

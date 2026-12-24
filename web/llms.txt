@@ -1,0 +1,24 @@
+# Toado
+
+> Place search, validation and enrichment for Vietnam. 1.7 million places from Overture Maps open data.
+
+Get a free key: POST {BASE}/v1/keys with body {}. Send it as the x-api-key header.
+
+## Calls
+- POST {BASE}/v1/search {"query": "nhà thuốc quận 3"}: plain Vietnamese or English, accents optional. Read `interpreted` to see how the query was understood. Filters: lat, lng, radius_m, bbox, categories, province, has, min_confidence, limit.
+- POST {BASE}/v1/validate {"name", "address" | "lat","lng" | "phone"}: status is likely_open, closed, unknown or not_found.
+- POST {BASE}/v1/enrich: same record, optional "attributes". Lists what is missing instead of guessing.
+- POST {BASE}/v1/site {"lat","lng"} or {"place": "chợ Bến Thành"}: elevation, water, land, power, access and places nearby. Every field has a source, date and status. absent means not mapped, not proven missing.
+- GET {BASE}/v1/changes: differences between the two latest data releases.
+- POST {BASE}/v1/jobs: bulk, up to 10,000 rows.
+- MCP (streamable HTTP): {BASE}/mcp
+
+## Limits to respect
+- not_found does not prove a business does not exist. likely_open is evidence from data, not a live check.
+- There are no opening hours, ratings or prices.
+- Site data is not a flood, legal or engineering assessment.
+- 1,000 credits a month, 5 requests a second. Wait for Retry-After on 429.
+
+## Reference
+- {BASE}/openapi.json
+- {BASE}/docs

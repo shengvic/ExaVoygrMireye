@@ -1,0 +1,304 @@
+"""API behaviour against the small sample database (data/sample.db)."""
+import csv
+import io
+import os
+import re
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+os.environ["TOADO_PLACES"] = str(ROOT / "data/sample.db")
+os.environ["TOADO_SITE"] = str(ROOT / "data/sample-site")
+os.environ["TOADO_APP_DB"] = tempfile.mktemp(suffix=".db")
+import pytest
+from fastapi.testclient import TestClient
+
+from app import accounts as A
+from app import main
+from app import text as T
+
+
+@pytest.fixture(scope="session")
+def c():
+    with TestClient(main.app, raise_server_exceptions=False) as c:
+        yield c
+
+
+@pytest.fixture
+def key(c):
+    kid, k = main.accounts.create_key("t")
+    return {"x-api-key": k}
+
+
+def rec(**kw):
+    r = main.engine.db.execute("SELECT name,address,lat,lng,id FROM places WHERE address IS NOT NULL AND length(name)>12 AND confidence>.8 AND dropped=0 LIMIT 1 OFFSET ?", (kw.get("skip", 0),)).fetchone()
+    return dict(zip(("name", "address", "lat", "lng", "id"), r))
+
+
+def test_auth(c, key):
+    assert c.post("/v1/search", json={"query": "spa"}).status_code == 401
+    assert c.post("/v1/search", json={"query": "spa"}, headers={"x-api-key": "td_nope"}).json()["error"]["code"] == "invalid_api_key"
+    assert c.post("/v1/search", json={"query": "spa"}, headers={"authorization": "Bearer " + key["x-api-key"]}).status_code == 200
+
+
+def test_key_is_hashed_and_shown_once(c):
+    k = c.post("/v1/keys", json={"label": "x"}).json()["api_key"]
+    dump = str(main.accounts.db.execute("SELECT hash,prefix FROM keys").fetchall())
+    assert k not in dump and k[9:] not in dump
+
+
+def test_search_shape_and_charge(c, key):
+    r = c.post("/v1/search", json={"query": "khách sạn", "limit": 3}, headers=key)
+    b = r.json()
+    assert len(b["results"]) == 3 and b["request_id"] == r.headers["x-request-id"]
+    p = b["results"][0]
+    assert p["sources"][0]["updated"] and 8 < p["location"]["lat"] < 24
+    assert c.get("/v1/usage", headers=key).json()["used"] == 1
+
+
+@pytest.mark.parametrize("radius", [300, 2000, 20000])
+def test_radius_is_strict(c, key, radius):
+    r = c.post("/v1/search", json={"lat": 10.7725, "lng": 106.698, "radius_m": radius, "limit": 50}, headers=key).json()
+    assert all(p["distance_m"] <= radius for p in r["results"])
+
+
+def test_bbox_is_strict_even_when_query_names_another_area(c, key):
+    box = [21.0, 105.8, 21.06, 105.88]
+    for q in ("", "spa", "spa Đà Nẵng", "cà phê gần chợ Bến Thành"):
+        for p in c.post("/v1/search", json={"query": q, "bbox": box, "limit": 50}, headers=key).json()["results"]:
+            assert box[0] <= p["location"]["lat"] <= box[2] and box[1] <= p["location"]["lng"] <= box[3]
+
+
+def test_accents_do_not_matter(c, key):
+    a, b = (c.post("/v1/search", json={"query": q}, headers=key).json()["results"] for q in ("khách sạn Đà Nẵng", "khach san da nang"))
+    assert a and [x["id"] for x in a] == [x["id"] for x in b]
+
+
+@pytest.mark.parametrize("body", [{}, {"query": "x" * 301}, {"query": "a", "lat": 1}, {"query": "a", "limit": 51}, {"query": "a", "radius_m": 5}, {"query": "a", "nope": 1},
+                                  {"query": "a", "bbox": [2, 2, 1, 1]}, {"query": "a", "lat": 91, "lng": 0}])
+def test_bad_search(c, key, body):
+    r = c.post("/v1/search", json=body, headers=key)
+    assert r.status_code == 422 and r.json()["error"]["code"] == "invalid_request"
+    assert c.get("/v1/usage", headers=key).json()["used"] == 0
+
+
+@pytest.mark.parametrize("q", ['"', "'; DROP TABLE places;--", "a AND OR NOT", "name:*", "NEAR(", "(((", "🙂", "日本", "%", "   gần   ", "ở", "near me", "\x00", "-", "đ", "in in in"])
+def test_hostile_queries_do_not_break(c, key, q):
+    assert c.post("/v1/search", json={"query": q}, headers=key).status_code in (200, 422)
+    assert c.post("/v1/validate", json={"name": q, "address": q}, headers=key).status_code in (200, 422)
+
+
+def test_validate_and_enrich(c, key):
+    p = rec()
+    v = c.post("/v1/validate", json={"name": p["name"], "address": p["address"], "lat": p["lat"], "lng": p["lng"]}, headers=key).json()
+    assert v["status"] == "likely_open" and v["place"]["id"] == p["id"] and "record_matched" in v["reasons"]
+    e = c.post("/v1/enrich", json={"name": p["name"], "lat": p["lat"], "lng": p["lng"], "attributes": ["coordinates", "phone"]}, headers=key).json()
+    assert e["matched"] and e["attributes"]["coordinates"]["value"] == {"lat": p["lat"], "lng": p["lng"]}
+    assert set(e["attributes"]) | set(e["missing"]) == {"coordinates", "phone"}
+
+
+def test_no_match_is_free_to_enrich(c, key):
+    body = {"name": "Zyxwqa Plombir Kvartz", "address": "999 Nowhere"}
+    assert c.post("/v1/validate", json=body, headers=key).json()["status"] == "not_found"
+    e = c.post("/v1/enrich", json=body, headers=key).json()
+    assert not e["matched"] and e["attributes"] == {}
+    assert c.get("/v1/usage", headers=key).json()["used"] == 1
+
+
+def test_validate_needs_a_place(c, key):
+    assert c.post("/v1/validate", json={"name": "Spa"}, headers=key).status_code == 422
+
+
+def test_place_lookup_and_reissued_id(c, key):
+    p = rec()
+    assert c.get("/v1/places/" + p["id"], headers=key).json()["place"]["name"] == p["name"]
+    assert c.get("/v1/places/none", headers=key).status_code == 404
+    old, new = main.engine.db.execute("SELECT * FROM aliases LIMIT 1").fetchone()
+    r = c.get("/v1/places/" + old, headers=key).json()
+    assert r["place"]["id"] == new and r["redirected_from"] == old
+
+
+def test_changes_paging(c, key):
+    a = c.get("/v1/changes?type=added&limit=3", headers=key).json()
+    b = c.get(f"/v1/changes?type=added&limit=3&cursor={a['next_cursor']}", headers=key).json()
+    assert len(a["changes"]) == len(b["changes"]) == 3 and not {x["place_id"] for x in a["changes"]} & {x["place_id"] for x in b["changes"]}
+    assert c.get("/v1/changes?type=nope", headers=key).status_code == 422
+
+
+def test_dropped_places_stay_out_of_search(c, key):
+    n, name, lat, lng = main.engine.db.execute("SELECT id,name,lat,lng FROM places WHERE dropped=1 AND confidence>.6 LIMIT 1").fetchone()
+    r = c.post("/v1/search", json={"query": name, "lat": lat, "lng": lng, "radius_m": 100, "limit": 50}, headers=key).json()
+    assert n not in {p["id"] for p in r["results"]}
+    v = c.post("/v1/validate", json={"name": name, "lat": lat, "lng": lng}, headers=key).json()
+    assert v["status"] == "unknown" and "dropped_from_latest_release" in v["reasons"]
+
+
+def test_credits_hold_under_concurrency(c):
+    kid, k = main.accounts.create_key("c", monthly=10)
+    row, got = {"id": kid, "monthly": 10}, []
+
+    def hit():
+        try:
+            main.accounts.charge(row, 1)
+            got.append(1)
+        except A.Refused as e:
+            assert e.status == 402
+    ts = [threading.Thread(target=hit) for _ in range(40)]
+    [t.start() for t in ts], [t.join() for t in ts]
+    assert len(got) == 10 and main.accounts.used(kid)[0] == 10
+    r = c.post("/v1/search", json={"query": "spa"}, headers={"x-api-key": k})
+    assert r.status_code == 402
+
+
+def test_rate_limit(c, key):
+    codes = [c.get("/v1/usage", headers=key) for _ in range(40)]
+    lim = [r for r in codes if r.status_code == 429]
+    assert lim and int(lim[0].headers["retry-after"]) >= 1
+
+
+def wait(c, key, jid):
+    for _ in range(200):
+        j = c.get("/v1/jobs/" + jid, headers=key)
+        if j.status_code == 200 and j.json()["status"] == "completed":
+            return j.json()
+        time.sleep(0.3)
+    raise AssertionError("job did not finish")
+
+
+def test_csv_job_roundtrip_and_isolation(c, key):
+    p = rec()
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["Name", "address", "latitude", "longitude", "extra"])
+    w.writerow([p["name"], p["address"], p["lat"], p["lng"], "ignored"])
+    w.writerow(["=HYPERLINK(1)", "999 Nowhere", "", "", ""])
+    r = c.post("/v1/jobs?kind=enrich", content=buf.getvalue().encode(), headers={**key, "content-type": "text/csv"})
+    assert r.status_code == 202, r.text
+    j = wait(c, key, r.json()["id"])
+    assert j["done"] == 2 and j["credits"] == 1
+    assert c.get("/v1/usage", headers=key).json()["used"] == 1
+    out = list(csv.DictReader(io.StringIO(c.get(f"/v1/jobs/{j['id']}/results?format=csv", headers=key).content.decode("utf-8-sig"))))
+    assert out[0]["place_id"] == p["id"] and out[1]["status"] == "not_found" and out[1]["name"].startswith("'=")
+    assert out[1]["lat"] == "" and out[0]["found_phone"][:1] != "'"
+    assert len(c.get(f"/v1/jobs/{j['id']}/results", headers=key).json()["results"]) == 2
+    other = {"x-api-key": main.accounts.create_key()[1]}
+    assert c.get("/v1/jobs/" + j["id"], headers=other).status_code == 404
+    assert c.get(f"/v1/jobs/{j['id']}/results", headers=other).status_code == 404
+
+
+@pytest.mark.parametrize("raw,code", [(b"foo\n1", "invalid_csv"), (b"name,address\n", "invalid_csv"), (b"name,address\nA,", "invalid_row"), (b"name,lat,lng\nA,x,1", "invalid_row"), (b"name,address\n\xff,b", "invalid_csv"),
+                                      (b"name,address\n" + b"a,b\n" * 10001, "too_many_rows")])
+def test_bad_csv(c, key, raw, code):
+    r = c.post("/v1/jobs?kind=validate", content=raw, headers={**key, "content-type": "text/csv"})
+    assert r.status_code == 422 and r.json()["error"]["code"] == code
+
+
+def test_job_survives_restart_without_double_charge(tmp_path):
+    acc = A.Accounts(tmp_path / "a.db")
+    kid, _ = acc.create_key(monthly=1000)
+    key = {"id": kid, "monthly": 1000}
+    jid = acc.create_job(key, "validate", [{"name": f"x{i}", "address": "y"} for i in range(230)], {})
+
+    class Eng:
+        calls = 0
+
+        def validate(self, **k):
+            Eng.calls += 1
+            return {"status": "not_found"}
+    n = iter(range(99))
+    acc.work(Eng(), stop=lambda: next(n) >= 2)       # "crash" after two batches
+    assert acc.job(key, jid)["done"] == 100
+    acc.db.execute("UPDATE jobs SET lease=0")
+    acc2 = A.Accounts(tmp_path / "a.db")
+    assert acc2.work(Eng())
+    j = acc2.job(key, jid)
+    assert (j["status"], j["done"], j["credits"], Eng.calls) == ("completed", 230, 230, 230) and acc2.used(kid)[0] == 230
+
+
+def test_old_jobs_are_deleted(tmp_path):
+    acc = A.Accounts(tmp_path / "a.db")
+    kid, _ = acc.create_key()
+    acc.create_job({"id": kid, "monthly": 10}, "validate", [{"name": "a"}], {})
+    acc.db.execute("UPDATE jobs SET created=created-8*86400")
+    acc.sweep()
+    assert acc.db.execute("SELECT (SELECT count(*) FROM jobs)+(SELECT count(*) FROM job_rows)").fetchone()[0] == 0
+
+
+def test_mcp(c, key):
+    call = lambda m, p=None, i=1: c.post("/mcp", json={"jsonrpc": "2.0", "id": i, "method": m, "params": p or {}}, headers=key)
+    assert call("initialize", {"protocolVersion": "2025-06-18"}).json()["result"]["serverInfo"]["name"] == "toado"
+    assert c.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"}, headers=key).status_code == 202
+    assert {t["name"] for t in call("tools/list").json()["result"]["tools"]} == {"search_places", "validate_place", "enrich_place", "describe_site"}
+    r = call("tools/call", {"name": "search_places", "arguments": {"query": "spa", "limit": 2}}).json()["result"]
+    assert len(r["structuredContent"]["results"]) == 2
+    assert call("tools/call", {"name": "search_places", "arguments": {"limit": 999}}).json()["result"]["isError"]
+    assert call("nope").json()["error"]["code"] == -32601
+    assert c.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}).status_code == 401
+
+
+def test_site_and_headers(c):
+    for u in ("/", "/playground", "/docs", "/bulk", "/llms.txt", "/openapi.json", "/healthz", "/tiles/6/50/29.png"):
+        r = c.get(u)
+        assert r.status_code == 200 and "default-src 'self'" in r.headers["content-security-policy"], u
+    assert c.get("/nope", headers={"accept": "text/html"}).status_code == 404
+    assert "error" in c.get("/nope").json()
+    assert "{BASE}" not in c.get("/llms.txt").text
+    for f in ROOT.glob("web/*.html"):
+        assert not re.search(r"<script(?! src)", f.read_text()), "inline scripts are blocked by the CSP"
+
+
+def test_large_body(c, key):
+    assert c.post("/v1/jobs?kind=validate", content=b"a" * 5_000_001, headers={**key, "content-type": "text/csv"}).status_code == 413
+
+
+def test_docs_examples_run(c, key):
+    html = (ROOT / "web/docs.html").read_text()
+    posts = re.findall(r'data-run="([^"]+)">.*?-d \'(.*?)\'</pre>', html, re.S)
+    assert len(posts) == 4
+    for path, body in posts:
+        assert c.post(path, content=body.encode(), headers={**key, "content-type": "application/json"}).status_code == 200
+    for path in re.findall(r'data-get="([^"]+)"', html):
+        assert c.get(path.replace("&amp;", "&"), headers=key).status_code == 200
+
+
+def test_demo_is_limited(c):
+    codes = {c.post("/demo/search", json={"query": "spa", "limit": 1}).status_code for _ in range(45)}
+    assert codes == {200, 429}
+
+
+def test_site_fields_are_sourced(c, key):
+    r = c.post("/v1/site", json={"lat": 10.7725, "lng": 106.698}, headers=key).json()
+    f = r["fields"]
+    assert f["ward"]["value"] == "Phường Bến Thành" and f["province"]["value"] == "Thành phố Hồ Chí Minh"
+    assert 0 < f["elevation"]["value"] < 60 and f["elevation"]["unit"] == "m"
+    assert f["land_cover"]["value"] == "urban"
+    assert f["nearest_waterway"]["value"]["distance_m"] < 3000
+    for v in f.values():
+        assert v["source"] and v["status"] in ("ok", "absent") and (v["status"] == "ok" or (v["value"] is None and v["note"]))
+    assert c.get("/v1/usage", headers=key).json()["used"] == 1
+
+
+def test_site_groups_and_place_id(c, key):
+    pid = c.post("/v1/search", json={"lat": 10.7725, "lng": 106.698, "radius_m": 3000, "limit": 1}, headers=key).json()["results"][0]["id"]
+    r = c.post("/v1/site", json={"place_id": pid, "groups": ["terrain"]}, headers=key).json()
+    assert set(r["fields"]) == {"elevation", "height_above_surroundings", "relief_300m"} and r["location"]["place"]["id"] == pid
+
+
+@pytest.mark.parametrize("body,code", [({"lat": 48.85, "lng": 2.35}, 422), ({"lat": 11.5564, "lng": 104.9282}, 422), ({}, 422), ({"lat": 10.7}, 422), ({"lat": 10.7, "lng": 106.7, "place": "x"}, 422), ({"place_id": "none"}, 404),
+                                       ({"place": "zzqx plombir kvartz"}, 404), ({"lat": 10.7, "lng": 106.7, "groups": ["nope"]}, 422)])
+def test_site_refusals_are_free(c, key, body, code):
+    assert c.post("/v1/site", json=body, headers=key).status_code == code
+    assert c.get("/v1/usage", headers=key).json()["used"] == 0
+
+
+def test_nearest_distance_matches_brute_force(c):
+    import shapely
+    import shapely.ops
+    s = main.sites
+    for lat, lng in ((10.7725, 106.698), (10.85, 106.60), (10.60, 106.90)):
+        got = s.nearest("substation", lat, lng, 50000)[1]
+        best = min(T.distance_m(lat, lng, *reversed(shapely.ops.nearest_points(shapely.Point(lng, lat), shapely.from_wkb(g))[1].coords[0]))
+                   for (g,) in s.db.execute("SELECT geom FROM features WHERE kind='substation'"))
+        assert abs(got - best) < max(5, best * 0.01)
