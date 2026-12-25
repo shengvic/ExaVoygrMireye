@@ -1,4 +1,15 @@
-FROM python:3.13-slim
+# Builds or refreshes the dataset. Only docker-compose.coolify.yml uses this stage.
+FROM python:3.13 AS data
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+WORKDIR /srv
+COPY requirements.txt requirements-dev.txt ./
+RUN --mount=type=secret,id=ca if [ -f /run/secrets/ca ]; then export PIP_CERT=/run/secrets/ca; fi; pip install --no-cache-dir -r requirements-dev.txt
+COPY app app
+COPY pipeline pipeline
+COPY evals evals
+CMD ["sh", "pipeline/ensure.sh"]
+
+FROM python:3.13-slim AS api
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 TOADO_PLACES=/data/places.db TOADO_APP_DB=/state/app.db
 WORKDIR /srv
 COPY requirements.txt .

@@ -34,6 +34,20 @@ the repository and `requirements-dev.txt` installed:
 
 To deploy new code, `git pull` and run the `up` command again.
 
+## Deploy on Coolify
+
+Coolify's own proxy handles HTTPS, so use `docker-compose.coolify.yml`, not `deploy/compose.yml` (its Caddy would fight for ports 80 and 443).
+
+1. Point the domain's A record at the server.
+2. In a project: **+ New**, **Public Repository**, `https://github.com/shengvic/ExaVoygrMireye.git`, branch `main`.
+3. Build strategy **Compose**. Base Directory `/`. Docker Compose Location `/docker-compose.coolify.yml`.
+4. Environment variable `TOADO_URL` = `https://your.domain`.
+5. Domain for service `api`: `https://your.domain:8080`. The `:8080` is the container port; visitors use the normal address.
+6. Deploy. The first deploy takes 10 to 15 minutes because it builds the dataset, and needs about 5 GB of free memory.
+
+**Monthly refresh:** set `REFRESH_DATA` to `yes`, redeploy, then set it back to `no`. If the refresh fails, the current data stays live.
+**Back up `app.db`** from the `api` container's terminal with the command under "Back up". Deleting the resource with its volumes deletes keys and usage.
+
 ## Refresh the data
 
 The `run --rm data` command above runs `pipeline.refresh`: it finds the two latest Overture releases, extracts them, builds the

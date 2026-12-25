@@ -1,0 +1,37 @@
+# For Coolify, whose own proxy handles HTTPS. Base directory: /   Compose location: /docker-compose.coolify.yml
+# Domain for the api service: https://your.domain:8080. See docs/RUNBOOK.md.
+services:
+  # Runs once per deploy. Builds the dataset if there is none (about 10 minutes, up to 5 GB of memory), otherwise exits at once.
+  data:
+    build:
+      context: .
+      target: data
+    restart: "no"
+    exclude_from_hc: true
+    environment:
+      REFRESH_DATA: ${REFRESH_DATA:-no}
+    volumes:
+      - dataset:/srv/data
+  api:
+    build:
+      context: .
+      target: api
+    restart: unless-stopped
+    depends_on:
+      data: {condition: service_completed_successfully}
+    environment:
+      TOADO_URL: ${TOADO_URL:?}
+      WORKERS: ${WORKERS:-4}
+      # No port is published, so only Coolify's proxy reaches this container.
+      TRUSTED_PROXIES: "*"
+    expose: ["8080"]
+    volumes:
+      - dataset:/data:ro
+      - state:/state
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  dataset:
+  state:
