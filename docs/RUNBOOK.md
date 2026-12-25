@@ -82,15 +82,33 @@ removing `app.db-wal` and `app.db-shm`, and starting again.
 
 ## Keys
 
-Revoke a key, or change its monthly credits, using its `key_id`:
+Run the owner's tool inside the `api` container (in Coolify: the service's Terminal tab). It needs a `key_id`, never the key itself.
 
-```bash
-docker compose -f deploy/compose.yml exec api python -c "from app.accounts import Accounts;Accounts('/state/app.db').revoke('key_...')"
+| Command | What it does |
+|---|---|
+| `python -m app.admin stats` | Keys, usage by month, sales |
+| `python -m app.admin grant key_... 5000` | Add purchased credits by hand, for a bank transfer or a lost key |
+| `python -m app.admin monthly key_... 50000` | Change a key's free monthly credits |
+| `python -m app.admin revoke key_...` | Stop a key working |
+
+## Take payments
+
+1. Open an account with Lemon Squeezy or Paddle and create one product per pack.
+2. Give each pack's checkout link a custom field named `key_id`. Lemon Squeezy: `https://STORE.lemonsqueezy.com/buy/VARIANT?checkout[custom][key_id]={key_id}`. Paddle: a hosted checkout link that passes `custom_data.key_id`.
+3. Add a webhook to `https://YOUR-DOMAIN/webhooks/billing`. Lemon Squeezy events: `order_created`, `order_refunded`. Paddle events: `transaction.completed`, `adjustment.created`, `adjustment.updated`.
+4. Set `TOADO_BILLING` (`lemonsqueezy` or `paddle`), `TOADO_BILLING_SECRET` (the webhook signing secret; mark it secret in Coolify) and `TOADO_PACKS`, then redeploy:
+
+```json
+[{"id":"starter","credits":10000,"price_usd":19,"product":"VARIANT_OR_PRICE_ID","checkout_url":"https://.../buy/...?checkout[custom][key_id]={key_id}"}]
 ```
 
-```bash
-docker compose -f deploy/compose.yml exec api python -c "from app.accounts import Accounts;Accounts('/state/app.db').db.execute('UPDATE keys SET monthly=50000 WHERE id=?',('key_...',))"
-```
+5. Buy a pack in the provider's test mode. `/dashboard` should show the credits within a minute. If not, the `api` log has a line `billing paid ... -> unknown_product` or `unknown_key` that says why.
+
+Set `TOADO_LEGAL_NAME` and `TOADO_CONTACT` so the terms and privacy pages stop saying "Draft".
+
+## Verify websites ahead of time
+
+`python -m app.verify --limit 2000` in the `api` container checks sites that have no recent result, so customers get instant answers. It is polite (one request per site plus robots.txt) but still outbound traffic: start small and read the summary line.
 
 ## Watch
 
@@ -114,4 +132,6 @@ docker compose -f deploy/compose.yml exec api python -c "from app.accounts impor
 | `TOADO_URL` | from request | Public address printed in llms.txt |
 | `TOADO_FREE_CREDITS` | 1000 | Monthly credits for new keys |
 | `TOADO_RATE`, `TOADO_BURST` | 5, 20 | Requests per second and burst for a key |
+| `TOADO_BILLING`, `TOADO_BILLING_SECRET`, `TOADO_PACKS` | unset | Payment provider, webhook secret and packs. Billing is off until all three are set |
+| `TOADO_LEGAL_NAME`, `TOADO_CONTACT` | unset | Operator name and contact shown on the terms and privacy pages |
 | `TRUSTED_PROXIES` | 127.0.0.1 | Addresses allowed to set the client address |

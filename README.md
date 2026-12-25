@@ -37,7 +37,11 @@ The sample site layers: `python -m pipeline.site --release NEW --bbox 106.4,10.5
 | `app/text.py`, `app/lexicon.py` | Vietnamese folding and the words people use for categories |
 | `app/engine.py` | Query understanding, ranking, matching, status |
 | `app/site.py` | Physical facts at a point |
-| `app/accounts.py` | Keys, credits, rate limits, bulk jobs |
+| `app/accounts.py` | Keys, credits, purchases, rate limits, bulk jobs |
+| `app/billing.py` | Credit packs and payment provider webhooks |
+| `app/verify.py` | Live website checks |
+| `app/admin.py` | Owner's command-line tool |
+| `docs/DECISIONS.md` | Architectural decisions and who made them |
 | `app/main.py` | HTTP API, MCP, website |
 | `evals/` | Accuracy, load and smoke checks |
 

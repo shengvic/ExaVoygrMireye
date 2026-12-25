@@ -16,6 +16,8 @@ Get a free key: POST {BASE}/v1/keys with body {}. Send it as the x-api-key heade
 ## Limits to respect
 - not_found does not prove a business does not exist. likely_open is evidence from data, not a live check.
 - There are no opening hours, ratings or prices.
+- Validate with "verify": true also reads the place's own website (3 credits when a site was checked, up to 8 s). See verification.result and signals. The web never marks a place closed by itself.
+- Paid credit packs: GET {BASE}/v1/billing/packs. A person buys them at {BASE}/dashboard.
 - Site data is not a flood, legal or engineering assessment.
 - 1,000 credits a month, 5 requests a second. Wait for Retry-After on 429.
 

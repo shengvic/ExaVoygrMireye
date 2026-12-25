@@ -38,11 +38,18 @@ function drawSearch(r) {
   out.append(list);
   if (!$("#here").checked) map.fitBounds(pts, { padding: [50, 50], maxZoom: 17 });
 }
+const WEB = { live: "the site is up", parked: "the domain is parked or for sale", domain_gone: "the domain no longer exists", page_missing: "the page is missing",
+  blocked: "the site doesn’t allow automated checks", unreachable: "the site didn’t answer", not_checkable: "no website of its own on record", not_checked: "not checked, try again" };
+function webCheck(v) {
+  const s = v.signals || {}, more = v.result !== "live" ? "" : s.closed_notice ? " and shows a closing notice" : s.names_business || s.phone_on_page ? " and names this business" : ", but doesn’t clearly name this business";
+  return (WEB[v.result] || v.result) + more + (v.checked_at ? `. Checked ${v.checked_at.slice(0, 10)}.` : ".");
+}
 function drawRecord(r) {
   if (mode === "validate") {
     out.replaceChildren(el("h2", { class: "st " + r.status, style: "margin-top:1.4rem" }, STATUS[r.status]));
     if (r.place) {
       out.append(el("p", {}, el("b", {}, r.place.name), `, match score ${r.match.score}`), details(r.place));
+      if (r.verification) out.append(el("p", { class: "note" }, "Website check: " + webCheck(r.verification)));
       L.marker([r.place.location.lat, r.place.location.lng], { icon: pin(1), title: r.place.name }).addTo(layer);
       map.setView([r.place.location.lat, r.place.location.lng], 16);
     } else out.append(el("p", {}, "No record matches well enough. This doesn’t prove the business doesn’t exist."), r.closest ? el("p", { class: "note" }, `Closest name: ${r.closest.name} (score ${r.closest.score})`) : null);
@@ -99,6 +106,7 @@ $("#p-record").addEventListener("submit", (e) => {
   e.preventDefault();
   const body = { name: $("#name").value };
   for (const k of ["address", "phone"]) if ($("#" + k).value.trim()) body[k] = $("#" + k).value;
+  if (mode === "validate" && $("#verify").checked) body.verify = true;
   run(body);
 });
 $("#p-site").addEventListener("submit", (e) => {
@@ -116,7 +124,7 @@ function select(t, focus) {
   mode = t.id.slice(2); ticket++;
   tabs.forEach((x) => { x.setAttribute("aria-selected", String(x === t)); x.tabIndex = x === t ? 0 : -1; });
   $("#p-search").hidden = mode !== "search"; $("#p-record").hidden = mode === "search" || mode === "site"; $("#p-site").hidden = mode !== "site";
-  if (!$("#p-record").hidden) { $("#p-record").setAttribute("aria-labelledby", t.id); $("#go").textContent = mode === "validate" ? "Validate" : "Enrich"; }
+  if (!$("#p-record").hidden) { $("#p-record").setAttribute("aria-labelledby", t.id); $("#go").textContent = mode === "validate" ? "Validate" : "Enrich"; $("#vwrap").hidden = mode !== "validate"; }
   out.replaceChildren(); raw.hidden = true; layer.clearLayers();
   if (focus) t.focus();
 }

@@ -1,4 +1,4 @@
-# Toado: product plan and specification (v1.1)
+# Toado: product plan and specification (v1.2)
 
 *Working name, from "tọa độ" (coordinates). Trademark and domain availability have not been checked.*
 
@@ -100,11 +100,13 @@ Compares the two latest releases by stable place ID. Types: `added`, `removed`, 
 
 | Call | Credits |
 |---|---|
-| search, validate, enrich (matched) | 1 |
+| search, validate, site, enrich (matched) | 1 |
+| validate with `verify: true`, when a website was checked | 3 |
 | enrich with no match, place lookup, changes, usage | 0 |
 | bulk row | same as the single call |
 
 Free key: 1,000 credits a month, 5 requests per second. Over the limit → `429` with `Retry-After`; out of credits → `402`.
+Purchased credits (v1.2) never expire and are used when a charge no longer fits in the month's free credits.
 Responses with errors are never charged.
 
 ### 3.6 Errors
@@ -130,6 +132,39 @@ Distances are straight lines.
 
 **Left out, because no nationwide open source was found and checked:** flood zones, land parcels and ownership, planning maps, land prices,
 driving times. `height_above_surroundings` is not a flood measure and the output says so.
+
+### 3.8 The business around the API (v1.2)
+
+Architectural choices and who made them are in [DECISIONS.md](DECISIONS.md).
+
+**Billing.** Credit packs are sold through a merchant of record (Lemon Squeezy or Paddle, by setting). `/dashboard` asks
+`POST /v1/billing/checkout` for the provider's checkout link, which carries the key ID. The provider calls
+`POST /webhooks/billing`; the signature is checked in constant time against the raw body, the order is credited exactly once,
+and a refund notice takes the unused credits back. Orders for an unknown key or product are acknowledged, logged as errors and
+not credited. Billing is off until the provider, secret and pack links are all set.
+
+**Account.** The key is the login. `/dashboard` shows usage, balance and purchases and can replace the key's secret
+(`POST /v1/keys/rotate`), which keeps credits and history. The owner's tool is `python -m app.admin`.
+
+**Live verification.** `verify: true` on validate reads the matched place's own website (never social networks or
+marketplaces) and adds `verification` with `result` (`live`, `parked`, `domain_gone`, `page_missing`, `blocked`,
+`unreachable`, `not_checkable`, `not_checked`) and, for a live page, `signals` (names the business, phone on page, closing
+notice, moved to another site). It can move a status between `likely_open` and `unknown` and never to `closed`. A place
+dropped from the latest data release is not revived by its website. Results are reused for 30 days, failures for 1 day.
+The fetcher connects only to public addresses on ports 80 and 443, pins the address it checked, re-checks every redirect,
+honours robots.txt, and gives up after 300 KB or 8 seconds. `python -m app.verify --limit N` pre-checks sites in a batch.
+
+**Pages.** `/pricing`, `/dashboard`, `/terms`, `/privacy`. The legal pages say "Draft" until `TOADO_LEGAL_NAME` and
+`TOADO_CONTACT` are set.
+
+Definition of done for v1.2:
+
+- B1 A paid order credits the right key once, however often the notice is repeated. B2 A forged, altered, unsigned or stale notice is refused.
+- B3 Free credits are used first; refunds of a call or bulk row go back to where the charge came from. B4 An existing account database upgrades in place.
+- V1 The fetcher refuses private, loopback, link-local and non-web addresses, including through redirects. V2 Each outcome maps to the documented status change.
+- V3 A check is charged only when a website was read, and a second check within 30 days does not fetch again. V4 Broken name lookups on the server are never read as dead domains.
+- W1 The new pages work at phone and desktop widths with no console errors.
+- X1 A purchase through the real provider's sandbox. **Needs the owner's merchant account.** X2 Verification against real business websites. **Not possible from the build environment.**
 
 ## 4. Architecture
 
@@ -189,6 +224,6 @@ A release ships only when every line below is proven by an automated test, a mea
 ## 6. After v1
 
 0. Site layers Mireye has and we lack: flood hazard, parcels, planning, driving distance, natural-language questions, filtering sites by criteria.
-1. Live verification (website reachable, social activity, phone) so closures can actually be detected.
+1. Verification, next steps: scheduled batch runs, bulk jobs, phone and map-listing signals.
 2. Ground-truth panel: hand-check 300 places in the field to calibrate the scores.
-3. Paid plans. 4. Webhook monitors on an area. 5. Thailand, Indonesia, Philippines. 6. Web and company search in the Exa direction.
+3. Email login and team accounts. 4. Webhook monitors on an area. 5. Thailand, Indonesia, Philippines. 6. Web and company search in the Exa direction.

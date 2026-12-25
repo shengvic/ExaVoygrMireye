@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Privacy | Toado</title><meta name="description" content="What Toado stores and for how long.">
+<link rel="icon" href="/static/icon.svg"><link rel="stylesheet" href="/static/site.css"></head>
+<body><a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap"><a class="plate" href="/">Toado</a><nav aria-label="Main"><a href="/playground">Playground</a><a href="/bulk">Bulk check</a><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/dashboard">Dashboard</a></nav></div></header>
+
+<main id="main" class="wrap" style="padding-block:2.5rem 4rem;max-width:760px"><h1>Privacy</h1>{DRAFT}
+<p>Toado is operated by <strong>{OPERATOR}</strong>. Contact: {CONTACT}.</p>
+<h2>What we store</h2>
+<div class="scroll"><table><tr><th>Data</th><th>Why</th><th>Kept for</th></tr>
+<tr><td>A hash of your API key, its label, and monthly counts of credits and requests</td><td>To run your account</td><td>Until you ask us to delete the key</td></tr>
+<tr><td>Bulk uploads and their results</td><td>To run the job</td><td>7 days</td></tr>
+<tr><td>A hash of your network address</td><td>Rate limits</td><td>2 days</td></tr>
+<tr><td>Order ID, pack, amount and date of purchases</td><td>To credit your key and handle refunds</td><td>As long as tax law requires</td></tr>
+<tr><td>Request logs: time, path, status and duration</td><td>To keep the service working</td><td>30 days</td></tr></table></div>
+<p>We don’t log your queries, addresses or keys, and we don’t use cookies or trackers. Your key is kept in your own browser tab while you use the dashboard.</p>
+<h2>Payments</h2><p>Card payments are handled by our payment partner, the merchant of record. They receive your name, email and card details; we receive only the order details above.</p>
+<h2>Places and businesses</h2><p>Place records come from open data published by the Overture Maps Foundation and may include business phone numbers, websites and email addresses that the sources made public. If a record about your business is wrong or should be removed, write to {CONTACT}.</p>
+<h2>Website checks</h2><p>When a customer asks, our verifier (<code>ToadoVerifier</code>) reads the public home page of a business’s own website. It follows robots.txt. To stop it, disallow <code>ToadoVerifier</code> in your robots.txt or write to us.</p>
+<h2>Your rights</h2><p>Write to {CONTACT} to see, correct or delete data linked to your key. Last updated: 25 December 2026.</p><p class="note">This is a plain-language template. Have a lawyer review it before relying on it.</p></main><footer><div class="wrap"><p>Place data © <a href="https://overturemaps.org">Overture Maps Foundation</a> and its contributors, including Meta, Microsoft, Foursquare and AllThePlaces. Boundaries © OpenStreetMap contributors, ODbL, via Overture. Elevation: © DLR e.V. 2010–2014 and © Airbus Defence and Space GmbH 2014–2018, provided under COPERNICUS by the European Union and ESA, all rights reserved. Land cover: © ESA WorldCover 2021, contains modified Copernicus Sentinel data (CC BY 4.0). Water, land use and power: © OpenStreetMap contributors, ODbL.</p><p class="note"><a href="/pricing">Pricing</a> · <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a> · Toado is a working name.</p></div></footer><script src="/static/site.js"></script></body></html>

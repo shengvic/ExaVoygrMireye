@@ -22,6 +22,12 @@ services:
     environment:
       TOADO_URL: ${TOADO_URL:?}
       WORKERS: ${WORKERS:-4}
+      # Optional. Billing stays off until the first three are set; the legal pages say "draft" until the last two are.
+      TOADO_BILLING: ${TOADO_BILLING:-}
+      TOADO_BILLING_SECRET: ${TOADO_BILLING_SECRET:-}
+      TOADO_PACKS: ${TOADO_PACKS:-}
+      TOADO_LEGAL_NAME: ${TOADO_LEGAL_NAME:-}
+      TOADO_CONTACT: ${TOADO_CONTACT:-}
       # No port is published, so only Coolify's proxy reaches this container.
       TRUSTED_PROXIES: "*"
     expose: ["8080"]

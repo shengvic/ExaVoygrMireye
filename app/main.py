@@ -1,6 +1,7 @@
 """HTTP API, MCP endpoint and website."""
 import csv
 import hashlib
+import html
 import ipaddress
 import io
 import json
@@ -20,14 +21,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from starlette.concurrency import run_in_threadpool as pool
 from starlette.exceptions import HTTPException
 
+from . import billing, verify
 from .accounts import ANON_BURST, ANON_RATE, FREE_CREDITS, Accounts, Refused
 from .engine import Engine, UnknownProvince
 from .site import GROUPS, Site
 from .tiles import Tiles
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get("TOADO_DATA", ROOT / "data"))
 PLACES = Path(os.environ.get("TOADO_PLACES", DATA / "places.db"))
@@ -39,6 +42,7 @@ engine: Engine = None
 accounts: Accounts = None
 tiles: Tiles = None
 sites: Site = None
+verifier: verify.Verifier = None
 _stop = threading.Event()
 
 
@@ -66,12 +70,13 @@ def warm():
 
 @asynccontextmanager
 async def lifespan(_):
-    global engine, accounts, tiles, sites
+    global engine, accounts, tiles, sites, verifier
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     engine = Engine(PLACES)
     accounts = Accounts(os.environ.get("TOADO_APP_DB", DATA / "app.db"))
     tiles = Tiles(PLACES.with_suffix(".points.npy"))
     sites = Site(SITE, engine)
+    verifier = verify.Verifier(accounts)
     threading.Thread(target=warm, daemon=True).start()
     _stop.clear()
     t = threading.Thread(target=worker, daemon=True)
@@ -211,6 +216,14 @@ class SiteIn(Strict):
         return self
 
 
+class ValidateIn(Record):
+    verify: bool = Field(False, description="Also read the place's own website for signs that it is still there. Costs 2 more credits when a website was checked.")
+
+
+class CheckoutIn(Strict):
+    pack: str = Field(max_length=40)
+
+
 class JobIn(Strict):
     kind: Literal["validate", "enrich"]
     rows: list[Record] = Field(min_length=1, max_length=MAX_ROWS)
@@ -247,15 +260,15 @@ def anon(request: Request):
 Key = Annotated[dict, Depends(need_key)]
 
 
-def paid(key, fn, free=lambda r: False):
-    accounts.charge(key, 1)
+def paid(key, fn, free=lambda r: False, reserve=1, cost=None):
+    """Reserve credits, run, and give back what the result did not cost. cost(result) defaults to 1, or 0 when free(result)."""
+    source = accounts.charge(key, reserve)
     try:
         r = fn()
     except BaseException:
-        accounts.refund(key["id"], 1)
+        accounts.refund(key["id"], reserve, source)
         raise
-    if free(r):
-        accounts.refund(key["id"], 1)
+    accounts.refund(key["id"], reserve - (cost(r) if cost else 0 if free(r) else 1), source)
     return r
 
 
@@ -274,8 +287,8 @@ def search(b: SearchIn, key: Key, request: Request):
 
 
 @app.post("/v1/validate", tags=["places"], summary="Check a business record against known places")
-def validate(b: Record, key: Key, request: Request):
-    return stamp(request, paid(key, lambda: engine.validate(**record(b))))
+def validate(b: ValidateIn, key: Key, request: Request):
+    return stamp(request, paid(key, lambda: do_validate(b), **verify_cost(b)))
 
 
 @app.post("/v1/enrich", tags=["places"], summary="Fill in missing details of a business record")
@@ -296,6 +309,21 @@ def do_search(b):
         return engine.search(**b.model_dump())
     except UnknownProvince:
         raise Refused(422, "unknown_province", "This province is not recognised. Use a current or former province name, such as Hà Nội or Bình Dương.")
+
+
+def verify_cost(b):
+    """A validation that also checked a website costs 3 credits, reserved up front."""
+    if not getattr(b, "verify", False):
+        return {}
+    return {"reserve": 3, "cost": lambda r: 3 if (r.get("verification") or {}).get("checked_at") else 1}
+
+
+def do_validate(b):
+    r = engine.validate(**record(b))
+    if getattr(b, "verify", False) and r["place"]:
+        r = verify.apply(r, verifier.check(r["place"]))
+        r["place"]["status"] = r["status"]
+    return r
 
 
 def site_report(b):
@@ -358,8 +386,50 @@ def create_key(b: KeyIn, request: Request):
 
 @app.get("/v1/usage", tags=["account"], summary="Credits used this month")
 def usage(key: Key):
-    used, reqs = accounts.used(key["id"])
-    return {"key_id": key["id"], "label": key["label"], "monthly_credits": key["monthly"], "used": used, "remaining": key["monthly"] - used, "requests": reqs}
+    used, reqs, bought = accounts.used(key["id"])
+    return {"key_id": key["id"], "label": key["label"], "monthly_credits": key["monthly"], "used": used, "remaining": key["monthly"] - used, "requests": reqs,
+            "purchased_balance": accounts.balance(key["id"]), "purchased_used_this_month": bought, "purchases": accounts.purchases(key["id"])}
+
+
+@app.post("/v1/keys/rotate", tags=["account"], summary="Replace this key's secret")
+def rotate_key(key: Key):
+    return {"api_key": accounts.rotate(key["id"]), "key_id": key["id"], "note": "The old key stopped working. Store this one now; it is shown once."}
+
+
+@app.get("/v1/billing/packs", tags=["account"], summary="Credit packs for sale")
+def packs():
+    return {"enabled": billing.READY, "packs": billing.public_packs(), "note": "Purchased credits do not expire and are used after the month's free credits."}
+
+
+@app.post("/v1/billing/checkout", tags=["account"], summary="Get a checkout link for a credit pack")
+def checkout(b: CheckoutIn, key: Key):
+    if not billing.READY:
+        raise Refused(503, "billing_unavailable", "Credit packs are not on sale yet.")
+    url = billing.checkout_url(b.pack, key["id"])
+    if not url:
+        raise Refused(404, "unknown_pack", "No such pack. See GET /v1/billing/packs.")
+    return {"url": url, "pack": b.pack, "key_id": key["id"]}
+
+
+@app.post("/webhooks/billing", include_in_schema=False)
+async def billing_webhook(request: Request):
+    if not billing.READY:
+        raise Refused(404, "not_found", "Not found.")
+    try:
+        ev = billing.parse(request.headers, await request.body())
+    except billing.BadSignature:
+        raise Refused(401, "bad_signature", "The signature does not match.")
+    except (ValueError, AttributeError, TypeError):
+        raise Refused(400, "bad_payload", "The notice could not be read.")
+    outcome = "ignored"
+    if ev.kind == "paid":
+        pack = billing.pack_for(ev.product)
+        outcome = await pool(accounts.add_purchase, ev.id, ev.key_id, billing.PROVIDER, pack["id"], pack["credits"] * ev.quantity, ev.amount, ev.currency) if pack else "unknown_product"
+    elif ev.kind == "refunded":
+        outcome = await pool(accounts.refund_purchase, ev.id)
+    # Orders that cannot be credited are logged for the owner; the provider is still told the notice arrived, or it would retry for days.
+    (log.error if outcome in ("unknown_product", "unknown_key") else log.info)("billing %s %s -> %s", ev.kind, ev.id, outcome)
+    return {"received": True, "outcome": outcome}
 
 
 CSV_COLS = {"name", "address", "lat", "lng", "phone"}
@@ -399,7 +469,6 @@ def read_csv(raw: bytes):
 @app.post("/v1/jobs", tags=["bulk"], status_code=202, summary="Start a bulk job (JSON body, or text/csv with ?kind=)",
           openapi_extra={"requestBody": {"required": True, "content": {"application/json": {"schema": JobIn.model_json_schema(ref_template="#/components/schemas/{model}")}, "text/csv": {"schema": {"type": "string"}}}}})
 async def create_job(request: Request, kind: Literal["validate", "enrich"] | None = None):
-    from starlette.concurrency import run_in_threadpool as pool
     key = await pool(need_key, request.headers.get("x-api-key"), request.headers.get("authorization"))
     raw = await request.body()
 
@@ -483,8 +552,8 @@ def demo_search(b: SearchIn, _: Anon, request: Request):
 
 
 @app.post("/demo/validate", include_in_schema=False)
-def demo_validate(b: Record, _: Anon, request: Request):
-    return stamp(request, engine.validate(**record(b)))
+def demo_validate(b: ValidateIn, _: Anon, request: Request):
+    return stamp(request, do_validate(b))
 
 
 @app.post("/demo/enrich", include_in_schema=False)
@@ -514,8 +583,9 @@ def schema(m):
 TOOLS = {
     "search_places": (SearchIn, "Search places in Vietnam in plain Vietnamese or English, e.g. 'nhà thuốc quận 3' or 'coffee near Ben Thanh market'. Returns name, address, phone, website, coordinates and how the query was understood.",
                       lambda b: do_search(b), None),
-    "validate_place": (Record, "Check whether a Vietnamese business record matches a known place. status is likely_open, closed, unknown or not_found. not_found does not prove the business does not exist.",
-                       lambda b: engine.validate(**record(b)), None),
+    "validate_place": (ValidateIn, "Check whether a Vietnamese business record matches a known place. status is likely_open, closed, unknown or not_found. not_found does not prove the business does not exist. "
+                       "Set verify to true to also read the place's own website; it costs 2 more credits and can take a few seconds.",
+                       do_validate, None),
     "enrich_place": (EnrichIn, "Fill in phone, website, email, socials, category, coordinates and address for a Vietnamese business record. Lists what is missing instead of guessing.",
                      lambda b: engine.enrich(**record(b), attributes=b.attributes), lambda r: not r["matched"]),
     "describe_site": (SiteIn, "Physical facts at a point in Vietnam, from lat/lng, a landmark name or a place_id: elevation, nearest water and sea, land cover and use, power grid, transport and places nearby. "
@@ -525,7 +595,6 @@ TOOLS = {
 
 @app.post("/mcp", include_in_schema=False)
 async def mcp(request: Request):
-    from starlette.concurrency import run_in_threadpool as pool
     key = await pool(need_key, request.headers.get("x-api-key"), request.headers.get("authorization"))
     try:
         msg = json.loads(await request.body())
@@ -553,7 +622,7 @@ async def mcp(request: Request):
             return err(-32602, "Unknown tool")
         try:
             body = t[0].model_validate(params.get("arguments") or {})
-            res = await pool(paid, key, lambda: t[2](body), t[3] or (lambda r: False))
+            res = await pool(paid, key, lambda: t[2](body), t[3] or (lambda r: False), **verify_cost(body))
         except ValidationError as e:
             return ok({"isError": True, "content": [{"type": "text", "text": "Invalid arguments: " + explain(e)}]})
         except Refused as e:
@@ -593,6 +662,22 @@ def page(name):
     return serve
 
 
-for route, name in (("/", "index"), ("/playground", "playground"), ("/docs", "docs"), ("/bulk", "bulk")):
+LEGAL = {"{OPERATOR}": os.environ.get("TOADO_LEGAL_NAME", ""), "{CONTACT}": os.environ.get("TOADO_CONTACT", "")}
+
+
+def legal(name):
+    """Terms and privacy pages. Without an operator name and contact address they say they are drafts."""
+    def serve():
+        s = (ROOT / f"web/{name}.html").read_text()
+        ready = all(LEGAL.values())
+        for k, v in LEGAL.items():
+            s = s.replace(k, html.escape(v) if ready else "[not set]")
+        return HTMLResponse(s.replace("{DRAFT}", "" if ready else '<p class="err" role="note">Draft. The operator has not published final terms yet.</p>'), headers={"cache-control": "no-cache"})
+    return serve
+
+
+for route in ("terms", "privacy"):
+    app.add_api_route("/" + route, legal(route), methods=["GET", "HEAD"], include_in_schema=False)
+for route, name in (("/", "index"), ("/playground", "playground"), ("/docs", "docs"), ("/bulk", "bulk"), ("/pricing", "pricing"), ("/dashboard", "dashboard")):
     app.add_api_route(route, page(name), methods=["GET", "HEAD"], include_in_schema=False)
 app.mount("/static", StaticFiles(directory=ROOT / "web/static", check_dir=False), name="static")

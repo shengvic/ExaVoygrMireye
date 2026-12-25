@@ -24,7 +24,12 @@ CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, key_id TEXT NOT NULL, kind 
   done INTEGER NOT NULL DEFAULT 0, credits INTEGER NOT NULL DEFAULT 0, error TEXT, created REAL NOT NULL, finished REAL, lease REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS job_rows(job_id TEXT, i INTEGER, input TEXT NOT NULL, output TEXT, PRIMARY KEY(job_id, i)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS jobs_open ON jobs(status, lease);
+CREATE TABLE IF NOT EXISTS purchases(id TEXT PRIMARY KEY, key_id TEXT NOT NULL, provider TEXT, pack TEXT, credits INTEGER NOT NULL, amount INTEGER,
+  currency TEXT, at REAL NOT NULL, refunded REAL);
+CREATE TABLE IF NOT EXISTS checks(url TEXT PRIMARY KEY, at REAL NOT NULL, result TEXT NOT NULL, detail BLOB);
 """
+# Columns added after the first release: (table, column, definition).
+ADDED = [("keys", "balance", "INTEGER NOT NULL DEFAULT 0"), ("usage", "paid", "INTEGER NOT NULL DEFAULT 0"), ("jobs", "source", "TEXT NOT NULL DEFAULT 'monthly'")]
 
 
 class Refused(Exception):
@@ -45,6 +50,10 @@ class Accounts:
     def __init__(self, path):
         self.path, self.local = str(path), threading.local()
         self.db.executescript("PRAGMA journal_mode=WAL;" + SCHEMA)
+        for table, col, definition in ADDED:
+            if col not in [r[1] for r in self.db.execute(f"PRAGMA table_info({table})")]:
+                with contextlib.suppress(sqlite3.OperationalError):     # another worker added it first
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {definition}")
 
     @property
     def db(self):
@@ -70,8 +79,14 @@ class Accounts:
     def create_key(self, label=None, monthly=None):
         key = "td_" + secrets.token_urlsafe(24)
         kid = "key_" + secrets.token_hex(8)
-        self.db.execute("INSERT INTO keys VALUES(?,?,?,?,?,?,NULL)", (kid, _hash(key), key[:9], label, monthly or FREE_CREDITS, time.time()))
+        self.db.execute("INSERT INTO keys(id,hash,prefix,label,monthly,created) VALUES(?,?,?,?,?,?)", (kid, _hash(key), key[:9], label, monthly or FREE_CREDITS, time.time()))
         return kid, key
+
+    def rotate(self, kid):
+        """Replace the secret of a key. Credits, usage and jobs stay with the key ID."""
+        key = "td_" + secrets.token_urlsafe(24)
+        self.db.execute("UPDATE keys SET hash=?, prefix=? WHERE id=?", (_hash(key), key[:9], kid))
+        return key
 
     def auth(self, key):
         r = self.db.execute("SELECT id,monthly,label,prefix FROM keys WHERE hash=? AND revoked IS NULL", (_hash(key),)).fetchone() if key else None
@@ -95,33 +110,78 @@ class Accounts:
 
     # credits
     def used(self, kid):
-        r = self.db.execute("SELECT credits,requests FROM usage WHERE key_id=? AND month=?", (kid, month())).fetchone()
-        return r or (0, 0)
+        r = self.db.execute("SELECT credits,requests,paid FROM usage WHERE key_id=? AND month=?", (kid, month())).fetchone()
+        return r or (0, 0, 0)
+
+    def balance(self, kid):
+        return self.db.execute("SELECT balance FROM keys WHERE id=?", (kid,)).fetchone()[0]
 
     def charge(self, key, credits, db=None):
-        """Reserve credits before the work; refund() gives them back when the call turns out to be free."""
+        """Reserve credits before the work and say where they came from; refund() gives them back when the call turns out to be free.
+
+        The month's free credits are used first. A charge that does not fit in what is left of them is taken whole from the purchased balance.
+        """
         def go(db):
             have = db.execute("SELECT credits FROM usage WHERE key_id=? AND month=?", (key["id"], month())).fetchone()
-            if (have[0] if have else 0) + credits > key["monthly"]:
-                raise Refused(402, "out_of_credits", "This month's credits are used up. They reset on the 1st (UTC).")
-            db.execute("INSERT INTO usage VALUES(?,?,?,1) ON CONFLICT(key_id,month) DO UPDATE SET credits=credits+?, requests=requests+1",
-                       (key["id"], month(), credits, credits))
+            free = (have[0] if have else 0) + credits <= key["monthly"]
+            if not free:
+                if db.execute("UPDATE keys SET balance=balance-? WHERE id=? AND balance>=?", (credits, key["id"], credits)).rowcount != 1:
+                    raise Refused(402, "out_of_credits", "This month's free credits are used up and the purchased balance is too low. "
+                                  "Free credits reset on the 1st (UTC). Buy more on the pricing page.")
+            db.execute("INSERT INTO usage(key_id,month,credits,requests,paid) VALUES(?,?,?,1,?) "
+                       "ON CONFLICT(key_id,month) DO UPDATE SET credits=credits+excluded.credits, paid=paid+excluded.paid, requests=requests+1",
+                       (key["id"], month(), credits if free else 0, 0 if free else credits))
+            return "monthly" if free else "balance"
         if db is not None:
             return go(db)
         with self.tx() as db:
-            go(db)
+            return go(db)
 
-    def refund(self, kid, credits):
-        if credits:
-            self.db.execute("UPDATE usage SET credits=max(0,credits-?) WHERE key_id=? AND month=?", (credits, kid, month()))
+    def refund(self, kid, credits, source="monthly", at=None, db=None):
+        if not credits:
+            return
+        db = db or self.db
+        if source == "balance":
+            db.execute("UPDATE keys SET balance=balance+? WHERE id=?", (credits, kid))
+            db.execute("UPDATE usage SET paid=max(0,paid-?) WHERE key_id=? AND month=?", (credits, kid, month(at)))
+        else:
+            db.execute("UPDATE usage SET credits=max(0,credits-?) WHERE key_id=? AND month=?", (credits, kid, month(at)))
+
+    # purchases
+    def add_purchase(self, pid, kid, provider, pack, credits, amount=None, currency=None):
+        """Credit a paid order once, however often the provider repeats the notice. Returns added, duplicate or unknown_key."""
+        with self.tx() as db:
+            if not db.execute("SELECT 1 FROM keys WHERE id=?", (kid,)).fetchone():
+                return "unknown_key"
+            if db.execute("INSERT OR IGNORE INTO purchases VALUES(?,?,?,?,?,?,?,?,NULL)", (pid, kid, provider, pack, credits, amount, currency, time.time())).rowcount != 1:
+                return "duplicate"
+            db.execute("UPDATE keys SET balance=balance+? WHERE id=?", (credits, kid))
+        return "added"
+
+    def refund_purchase(self, pid):
+        """Take back what is left of a refunded order's credits. Returns refunded, duplicate or unknown."""
+        with self.tx() as db:
+            r = db.execute("SELECT key_id,credits,refunded FROM purchases WHERE id=?", (pid,)).fetchone()
+            if not r:
+                return "unknown"
+            if r[2]:
+                return "duplicate"
+            db.execute("UPDATE purchases SET refunded=? WHERE id=?", (time.time(), pid))
+            db.execute("UPDATE keys SET balance=max(0,balance-?) WHERE id=?", (r[1], r[0]))
+        return "refunded"
+
+    def purchases(self, kid, limit=20):
+        iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)) if t else None
+        return [{"id": i, "pack": p, "credits": c, "amount": a, "currency": cur, "at": iso(at), "refunded_at": iso(rf)} for i, p, c, a, cur, at, rf in self.db.execute(
+            "SELECT id,pack,credits,amount,currency,at,refunded FROM purchases WHERE key_id=? ORDER BY at DESC LIMIT ?", (kid, limit))]
 
     # jobs
     def create_job(self, key, kind, rows, options):
         jid = "job_" + secrets.token_hex(12)
         with self.tx() as db:
-            self.charge(key, len(rows), db)     # reserved now, unmatched enrich rows are refunded
-            db.execute("INSERT INTO jobs(id,key_id,kind,options,status,total,created) VALUES(?,?,?,?,'queued',?,?)",
-                       (jid, key["id"], kind, json.dumps(options), len(rows), time.time()))
+            source = self.charge(key, len(rows), db)     # reserved now, unmatched enrich rows are refunded
+            db.execute("INSERT INTO jobs(id,key_id,kind,options,status,total,created,source) VALUES(?,?,?,?,'queued',?,?,?)",
+                       (jid, key["id"], kind, json.dumps(options), len(rows), time.time(), source))
             db.executemany("INSERT INTO job_rows VALUES(?,?,?,NULL)", [(jid, i, json.dumps(r, ensure_ascii=False)) for i, r in enumerate(rows)])
         return jid
 
@@ -142,7 +202,7 @@ class Accounts:
         """Take one unfinished job. A dead worker's lease runs out and another worker continues where it stopped."""
         now = time.time()
         with self.tx() as db:
-            r = db.execute("SELECT id,key_id,kind,options,created FROM jobs WHERE status IN ('queued','running') AND lease<? ORDER BY created LIMIT 1", (now,)).fetchone()
+            r = db.execute("SELECT id,key_id,kind,options,created,source FROM jobs WHERE status IN ('queued','running') AND lease<? ORDER BY created LIMIT 1", (now,)).fetchone()
             if r:
                 db.execute("UPDATE jobs SET status='running', lease=? WHERE id=?", (now + LEASE, r[0]))
         return r
@@ -172,7 +232,7 @@ class Accounts:
                 changed = db.executemany("UPDATE job_rows SET output=? WHERE job_id=? AND i=? AND output IS NULL", done).rowcount
                 if changed == len(done):
                     db.execute("UPDATE jobs SET done=done+?, credits=credits+?, lease=? WHERE id=?", (len(done), len(done) - free, time.time() + LEASE, jid))
-                    db.execute("UPDATE usage SET credits=max(0,credits-?) WHERE key_id=? AND month=?", (free, kid, month(j[4])))
+                    self.refund(kid, free, j[5], j[4], db)
                 else:
                     raise RuntimeError("another worker holds this job")
         self.db.execute("UPDATE jobs SET lease=0 WHERE id=?", (jid,))
@@ -184,3 +244,4 @@ class Accounts:
             db.execute("DELETE FROM job_rows WHERE job_id IN (SELECT id FROM jobs WHERE created<?)", (cut,))
             db.execute("DELETE FROM jobs WHERE created<?", (cut,))
             db.execute("DELETE FROM buckets WHERE at<?", (time.time() - 2 * 86400,))
+            db.execute("DELETE FROM checks WHERE at<?", (time.time() - 120 * 86400,))

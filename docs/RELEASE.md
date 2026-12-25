@@ -1,4 +1,4 @@
-# Release report: v1.1.1
+# Release report: v1.2.0
 
 v1.1 adds site facts (`/v1/site`, `describe_site`). A2 to A6 were measured on v1.0 with the same place data and search code; the rest was rerun on v1.1.
 
@@ -49,6 +49,36 @@ intents are 40 of 40 and 24 of 25, site facts 13 of 13, and load p95 is 100 ms s
 | IPv6 clients could dodge anonymous limits | Limited per /64 |
 | Very large `bbox` searches saw only the top nationwide candidates | A 1-degree cell level is indexed. Not reproduced before the fix |
 
+## v1.2.0: billing, dashboard and live verification
+
+Built on 25 December 2026. See [DECISIONS.md](DECISIONS.md) for who chose what.
+
+| ID | Requirement | Result | Evidence |
+|---|---|---|---|
+| B1 | A paid order credits the key once | Pass | Tests replay the signed notice; second delivery returns `duplicate` |
+| B2 | Bad notices are refused | Pass | Wrong secret, altered body, missing signature and a stale Paddle timestamp all fail |
+| B3 | Credit sources and refunds | Pass | Tests for single calls, refused calls, unmatched enrich and a bulk job paid from the balance |
+| B4 | Old account database upgrades | Pass | Test opens a v1.1 schema and charges against it |
+| V1 | Fetcher refuses private addresses | Pass | 11 address forms refused before any connection; a redirect to 169.254.169.254 is refused |
+| V2 | Outcomes change the status as documented | Pass | 10 cases |
+| V3 | Charged only when a site was read; reused for 30 days | Pass | Test counts requests reaching a local test site |
+| V4 | Broken DNS is not read as a dead domain | Pass | Test; also seen for real in the build environment, where outside sites cannot be resolved |
+| W1 | New pages in a browser | Pass | Chromium at 1360 and 390 px: pricing, dashboard (create key, simulated order, checkout redirect, key replacement), terms, privacy, playground checkbox. 0 console errors, no sideways scroll |
+| X1 | Purchase through the real provider | **Not done** | Needs the owner's merchant account. The notice formats are written from the providers' public documentation as recalled, not from a live account |
+| X2 | Verification against real business sites | **Not done** | The build environment cannot reach them. Tested against a local site only |
+
+Regression on the full dataset after these changes: 144 tests pass, 1 skipped; accuracy check PASS; held-out intents 24 of 25;
+site facts 13 of 13; smoke PASS; load p95 110 ms search, 168 ms validate, 102 ms site at 150 requests a second
+(a first run on the same code gave 182, 235 and 273 ms; the machine is shared).
+
+Known limits of v1.2:
+
+- About a third of places list a website and roughly half of those are social or marketplace links, so about one place in five can be verified.
+- "Names the business" is a word match on the home page. A chain's site names every branch, so it says the brand is alive, not this branch.
+- A lost key cannot be recovered by its owner. The balance can be moved by hand.
+- Verification is not available in bulk jobs.
+- Each live check holds one of the server's request threads for up to 8 seconds. At most 6 run at once per worker.
+
 ## What these numbers do not say
 
 - Accuracy evals use the source record as the truth. They show that Toado finds the right **record**, not that the record is
@@ -65,6 +95,7 @@ intents are 40 of 40 and 24 of 25, site facts 13 of 13, and load p95 is 100 ms s
 
 ## Before selling it
 
+0. Open a merchant-of-record account, set the billing settings, and buy a pack in the provider's sandbox (X1). Run `python -m app.verify --limit 200` on the server and read the results by hand (X2).
 1. Have a lawyer review the ODbL terms on the boundary data and add terms of service and a privacy notice.
 2. Check the name "Toado" for trademark and domain availability.
 3. Compare directly with Voygr, Exa and Mireye. None of the sites could be opened from the build environment.

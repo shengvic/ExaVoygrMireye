@@ -8,6 +8,11 @@ services:
       TOADO_URL: https://${TOADO_DOMAIN:?set TOADO_DOMAIN}
       # Only Caddy can reach this container, so its forwarded client address is trusted.
       TRUSTED_PROXIES: "*"
+      TOADO_BILLING: ${TOADO_BILLING:-}
+      TOADO_BILLING_SECRET: ${TOADO_BILLING_SECRET:-}
+      TOADO_PACKS: ${TOADO_PACKS:-}
+      TOADO_LEGAL_NAME: ${TOADO_LEGAL_NAME:-}
+      TOADO_CONTACT: ${TOADO_CONTACT:-}
     volumes:
       - ${TOADO_DATA_DIR:-../data}:/data:ro
       - state:/state

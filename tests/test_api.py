@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parent.parent
 os.environ["TOADO_PLACES"] = str(ROOT / "data/sample.db")
 os.environ["TOADO_SITE"] = str(ROOT / "data/sample-site")
 os.environ["TOADO_APP_DB"] = tempfile.mktemp(suffix=".db")
+os.environ["TOADO_BILLING"], os.environ["TOADO_BILLING_SECRET"] = "lemonsqueezy", "whsec_test"
+os.environ["TOADO_PACKS"] = '[{"id":"starter","credits":10000,"price_usd":19,"product":"111","checkout_url":"https://shop.test/buy/a?checkout[custom][key_id]={key_id}"}]'
 import pytest
 from fastapi.testclient import TestClient
 
@@ -366,3 +368,293 @@ def test_shared_hotline_does_not_pick_a_branch_elsewhere():
     key, a, b = found
     assert e.match(b["name"], lat=b["lat"], lng=b["lng"], phone="0" + key)[1]["id"] == b["id"]
     assert e.match(a["name"], lat=a["lat"] + 0.5, lng=a["lng"], phone="0" + key)[0] < 0.68
+
+
+# ---------- billing ----------
+import hashlib
+import hmac
+import http.server
+import json
+
+from app import billing, verify
+
+
+def ls_order(key_id, order="1001", event="order_created", status="paid", variant=111, secret="whsec_test"):
+    raw = json.dumps({"meta": {"event_name": event, "custom_data": {"key_id": key_id}},
+                      "data": {"id": order, "attributes": {"status": status, "total": 1900, "currency": "USD", "first_order_item": {"variant_id": variant, "quantity": 1}}}}).encode()
+    return raw, {"x-signature": hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest(), "content-type": "application/json"}
+
+
+def kid_of(c, key):
+    return c.get("/v1/usage", headers=key).json()["key_id"]
+
+
+def test_purchase_credits_the_key_once(c, key):
+    kid = kid_of(c, key)
+    url = c.post("/v1/billing/checkout", json={"pack": "starter"}, headers=key).json()["url"]
+    assert url.endswith("[key_id]=" + kid) and c.post("/v1/billing/checkout", json={"pack": "nope"}, headers=key).status_code == 404
+    raw, h = ls_order(kid, "2001")
+    assert c.post("/webhooks/billing", content=raw, headers=h).json()["outcome"] == "added"
+    assert c.post("/webhooks/billing", content=raw, headers=h).json()["outcome"] == "duplicate"
+    u = c.get("/v1/usage", headers=key).json()
+    assert u["purchased_balance"] == 10000 and u["purchases"][0]["pack"] == "starter" and u["purchases"][0]["amount"] == 1900
+
+
+def test_webhook_needs_a_valid_signature(c, key):
+    kid = kid_of(c, key)
+    raw, h = ls_order(kid, "2002", secret="wrong")
+    assert c.post("/webhooks/billing", content=raw, headers=h).status_code == 401
+    raw, h = ls_order(kid, "2002")
+    assert c.post("/webhooks/billing", content=raw + b" ", headers=h).status_code == 401
+    assert c.post("/webhooks/billing", content=raw, headers={"content-type": "application/json"}).status_code == 401
+    assert c.get("/v1/usage", headers=key).json()["purchased_balance"] == 0
+
+
+def test_webhook_odd_orders_are_acknowledged_but_not_credited(c, key):
+    kid = kid_of(c, key)
+    for args, want in (((kid, "2003"), "ignored"), (("key_missing", "2004"), "unknown_key"), ((kid, "2005"), "unknown_product")):
+        raw, h = ls_order(*args, status="pending" if want == "ignored" else "paid", variant=999 if want == "unknown_product" else 111)
+        r = c.post("/webhooks/billing", content=raw, headers=h)
+        assert r.status_code == 200 and r.json()["outcome"] == want
+    assert c.get("/v1/usage", headers=key).json()["purchased_balance"] == 0
+
+
+def test_free_credits_first_then_purchased_and_refunds_go_back(c):
+    kid, k = main.accounts.create_key("small", monthly=2)
+    key = {"x-api-key": k}
+    assert c.post("/v1/search", json={"query": "cafe"}, headers=key).status_code == 200
+    assert c.post("/v1/search", json={"query": "cafe"}, headers=key).status_code == 200
+    r = c.post("/v1/search", json={"query": "cafe"}, headers=key)
+    assert r.status_code == 402 and "pricing" in r.json()["error"]["message"]
+    assert main.accounts.add_purchase("t_1", kid, "manual", "manual", 5) == "added"
+    assert c.post("/v1/search", json={"query": "cafe"}, headers=key).status_code == 200
+    assert c.post("/v1/search", json={"province": "Nowhere"}, headers=key).status_code == 422       # refused: goes back to the balance
+    assert c.post("/v1/enrich", json={"name": "Zzqx Plombir", "address": "1 Nowhere"}, headers=key).json()["matched"] is False
+    u = c.get("/v1/usage", headers=key).json()
+    assert (u["remaining"], u["purchased_balance"], u["purchased_used_this_month"]) == (0, 4, 1)
+
+
+def test_refunded_order_takes_unused_credits_back(c, key):
+    kid = kid_of(c, key)
+    raw, h = ls_order(kid, "2006")
+    c.post("/webhooks/billing", content=raw, headers=h)
+    raw, h = ls_order(kid, "2006", event="order_refunded", status="refunded")
+    assert c.post("/webhooks/billing", content=raw, headers=h).json()["outcome"] == "refunded"
+    assert c.post("/webhooks/billing", content=raw, headers=h).json()["outcome"] == "duplicate"
+    u = c.get("/v1/usage", headers=key).json()
+    assert u["purchased_balance"] == 0 and u["purchases"][0]["refunded_at"]
+
+
+def test_bulk_job_paid_from_balance_refunds_to_balance(c):
+    kid, k = main.accounts.create_key("bulk", monthly=1)
+    key = {"x-api-key": k}
+    main.accounts.add_purchase("t_2", kid, "manual", "manual", 10)
+    rows = [{"name": "Zzqx Plombir Kvartz", "address": "1 Nowhere"}, {"name": rec()["name"], "address": rec()["address"]}]
+    j = c.post("/v1/jobs", json={"kind": "enrich", "rows": rows}, headers=key).json()
+    for _ in range(100):
+        if c.get("/v1/jobs/" + j["id"], headers=key).json()["status"] == "completed":
+            break
+        time.sleep(0.1)
+    u = c.get("/v1/usage", headers=key).json()
+    assert u["purchased_balance"] == 9 and u["purchased_used_this_month"] == 1 and u["remaining"] == 1
+
+
+def test_paddle_signature_and_events():
+    body = json.dumps({"event_type": "transaction.completed", "data": {"id": "txn_1", "custom_data": {"key_id": "key_x"}, "currency_code": "USD",
+                                                                       "items": [{"price": {"id": "pri_1"}, "quantity": 2}], "details": {"totals": {"grand_total": "3800"}}}}).encode()
+    sig = lambda ts, raw: {"paddle-signature": f"ts={ts};h1=" + hmac.new(b"s", f"{ts}:".encode() + raw, hashlib.sha256).hexdigest()}
+    ev = billing.paddle(sig(1000, body), body, "s", now=1100)
+    assert (ev.kind, ev.id, ev.key_id, ev.product, ev.quantity, ev.amount) == ("paid", "pd_txn_1", "key_x", "pri_1", 2, 3800)
+    for headers, raw, now in ((sig(1000, body), body, 2000), (sig(1000, body), body + b" ", 1100), ({}, body, 1100)):      # stale, altered, unsigned
+        with pytest.raises(billing.BadSignature):
+            billing.paddle(headers, raw, "s", now=now)
+    refund = json.dumps({"event_type": "adjustment.updated", "data": {"action": "refund", "status": "approved", "transaction_id": "txn_1"}}).encode()
+    assert billing.paddle(sig(1000, refund), refund, "s", now=1000).id == "pd_txn_1"
+
+
+def test_key_rotation_keeps_the_account(c, key):
+    kid = kid_of(c, key)
+    new = c.post("/v1/keys/rotate", headers=key).json()["api_key"]
+    assert c.get("/v1/usage", headers=key).status_code == 401
+    assert c.get("/v1/usage", headers={"x-api-key": new}).json()["key_id"] == kid
+
+
+def test_old_account_database_is_upgraded():
+    path = tempfile.mktemp(suffix=".db")
+    import sqlite3
+    db = sqlite3.connect(path)
+    db.executescript("""CREATE TABLE keys(id TEXT PRIMARY KEY, hash TEXT UNIQUE NOT NULL, prefix TEXT NOT NULL, label TEXT, monthly INTEGER NOT NULL, created REAL NOT NULL, revoked REAL);
+      CREATE TABLE usage(key_id TEXT, month TEXT, credits INTEGER NOT NULL, requests INTEGER NOT NULL, PRIMARY KEY(key_id, month));
+      INSERT INTO keys VALUES('key_old','h','td_x',NULL,1000,0,NULL); INSERT INTO usage VALUES('key_old','%s',7,7);""" % A.month())
+    db.close()
+    a = A.Accounts(path)
+    assert a.charge({"id": "key_old", "monthly": 1000}, 1) == "monthly" and a.used("key_old") == (8, 8, 0) and a.balance("key_old") == 0
+
+
+def test_pages_and_legal_drafts(c):
+    for path in ("/pricing", "/dashboard", "/terms", "/privacy"):
+        r = c.get(path)
+        assert r.status_code == 200 and "<h1>" in r.text
+    assert "Draft." in c.get("/terms").text and "{OPERATOR}" not in c.get("/privacy").text
+    assert c.get("/v1/billing/packs").json()["enabled"] is True
+
+
+# ---------- live verification ----------
+PAGES = {"/": (200, "<html><head><title>Phở Thìn Lò Đúc</title><script>var x='ngừng hoạt động'</script></head><body>Phở Thìn, 13 Lò Đúc. Gọi 024 3821 2709</body></html>"),
+         "/closed": (200, "<title>Quán Cũ</title><body>Quán Cũ đã ngừng hoạt động từ tháng 6.</body>"),
+         "/parked": (200, "<title>quancu.vn</title><body>This domain is for sale. Buy this domain today.</body>"),
+         "/old": (301, "/"), "/gone/page": (404, "nope"), "/secret": (200, "hidden"), "/loop": (302, "/loop"), "/away": (302, "http://169.254.169.254/latest/meta-data"),
+         "/robots.txt": (200, "User-agent: ToadoVerifier\nDisallow: /secret\n")}
+
+
+@pytest.fixture(scope="module")
+def web():
+    class H(http.server.BaseHTTPRequestHandler):
+        hits = []
+
+        def do_GET(self):
+            H.hits.append(self.path)
+            status, body = PAGES.get(self.path, (404, "missing"))
+            self.send_response(status)
+            if status in (301, 302):
+                self.send_header("Location", body)
+                body = ""
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+        def log_message(self, *a):
+            pass
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    yield f"http://localhost.test-toado.invalid:{s.server_port}", H
+    s.shutdown()
+
+
+@pytest.fixture
+def local(web, monkeypatch):
+    """Resolve the test host to this machine, and let the verifier reach it."""
+    real = verify.socket.getaddrinfo
+    monkeypatch.setattr(verify.socket, "getaddrinfo", lambda h, *a, **k: real("127.0.0.1" if h.endswith(".invalid") else h, *a, **k))
+    return web[0]
+
+
+def test_fetch_reads_a_live_page(local):
+    p = verify.fetch(local + "/old", allow_private=True)
+    assert p["result"] == "live" and p["title"] == "Phở Thìn Lò Đúc" and not p["closed_notice"] and "pho thin" in p["text"]
+    s = verify.signals({"name": "Phở Thìn", "phones": ["+842438212709"]}, p)
+    assert s["names_business"] and s["phone_on_page"] and not s["moved_to_other_site"]
+    assert not verify.signals({"name": "Bún Chả Hương Liên", "phones": []}, p)["names_business"]
+
+
+@pytest.mark.parametrize("path,result", [("/closed", "live"), ("/parked", "parked"), ("/gone/page", "live"), ("/secret", "blocked"), ("/loop", "unreachable"), ("/away", "refused")])
+def test_fetch_outcomes(local, path, result):
+    p = verify.fetch(local + path, allow_private=path != "/away")
+    assert p["result"] == result
+    if path == "/closed":
+        assert p["closed_notice"]
+    if path == "/gone/page":
+        assert p["page_moved"]
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1/", "http://10.0.0.5/", "http://169.254.169.254/latest", "http://[::1]/", "http://localhost/", "https://192.168.1.1/",
+                                 "http://example.com:8080/", "ftp://example.com/", "http://0.0.0.0/", "http://[::ffff:127.0.0.1]/", "http://2130706433/"])
+def test_private_and_odd_addresses_are_never_fetched(url):
+    with pytest.raises(verify.Refusal) as e:
+        verify.get(url, time.monotonic() + 3)
+    assert e.value.result in ("refused", "domain_gone", "unreachable") and e.value.why != "connection"
+
+
+def test_redirect_to_a_private_address_is_refused(local, web, monkeypatch):
+    real, asked = verify.resolve, []
+
+    def only_the_test_host(host, port, allow_private):
+        asked.append(host)
+        return real(host, port, host.endswith(".invalid"))
+    monkeypatch.setattr(verify, "resolve", only_the_test_host)
+    web[1].hits.clear()
+    p = verify.fetch(local + "/away", allow_private=True)
+    assert p["result"] == "refused" and p["why"] == "private address" and asked[-1] == "169.254.169.254" and "/away" in web[1].hits
+
+
+@pytest.mark.parametrize("url,ok", [("https://www.phothin.vn/menu", True), ("https://www.facebook.com/phothin", False), ("https://shopee.vn/x", False), ("http://user:pw@a.vn/", False),
+                                    ("javascript:alert(1)", False), ("https://phothin.blogspot.com", False), ("http://nodot/", False)])
+def test_only_a_business_own_site_is_checkable(url, ok):
+    assert bool(verify.checkable(url)) is ok
+
+
+def test_validate_with_verify_charges_and_caches(c, key, local, web, monkeypatch):
+    monkeypatch.setattr(main, "verifier", verify.Verifier(main.accounts, allow_private=True))
+    p = rec()
+    real = main.engine.validate
+
+    def with_site(**kw):
+        r = real(**kw)
+        if r["place"]:
+            r["place"]["websites"], r["place"]["name"] = [local + "/", "https://facebook.com/x"], "Phở Thìn"
+        return r
+    monkeypatch.setattr(main.engine, "validate", with_site)
+    body = {"name": p["name"], "address": p["address"], "verify": True}
+    web[1].hits.clear()
+    r = c.post("/v1/validate", json=body, headers=key).json()
+    assert r["verification"]["result"] == "live" and r["verification"]["signals"]["names_business"] and "website_live_and_names_business" in r["reasons"]
+    assert c.get("/v1/usage", headers=key).json()["used"] == 3
+    first = len(web[1].hits)
+    c.post("/v1/validate", json=body, headers=key)
+    assert len(web[1].hits) == first and c.get("/v1/usage", headers=key).json()["used"] == 6      # reused, not fetched again
+    c.post("/v1/validate", json={**body, "verify": False}, headers=key)
+    assert c.get("/v1/usage", headers=key).json()["used"] == 7
+
+
+def test_verify_without_a_checkable_site_costs_one(c, key, monkeypatch):
+    p = rec()
+    real = main.engine.validate
+
+    def social_only(**kw):
+        r = real(**kw)
+        if r["place"]:
+            r["place"]["websites"] = ["https://facebook.com/x"]
+        return r
+    monkeypatch.setattr(main.engine, "validate", social_only)
+    r = c.post("/v1/validate", json={"name": p["name"], "address": p["address"], "verify": True}, headers=key).json()
+    assert r["verification"]["result"] == "not_checkable" and c.get("/v1/usage", headers=key).json()["used"] == 1
+    r = c.post("/v1/validate", json={"name": "Zzqx Plombir Kvartz", "address": "1 Nowhere", "verify": True}, headers=key).json()
+    assert r["status"] == "not_found" and "verification" not in r and c.get("/v1/usage", headers=key).json()["used"] == 2
+
+
+@pytest.mark.parametrize("status,check,want,reason", [
+    ("likely_open", {"result": "domain_gone"}, "unknown", "website_gone"),
+    ("likely_open", {"result": "parked"}, "unknown", "website_gone"),
+    ("likely_open", {"result": "live", "signals": {"closed_notice": True, "names_business": True, "phone_on_page": False, "moved_to_other_site": False}}, "unknown", "website_has_closed_notice"),
+    ("unknown", {"result": "live", "signals": {"closed_notice": False, "names_business": True, "phone_on_page": False, "moved_to_other_site": False}}, "likely_open", "website_live_and_names_business"),
+    ("unknown", {"result": "live", "signals": {"closed_notice": False, "names_business": False, "phone_on_page": False, "moved_to_other_site": False}}, "unknown", "website_live_but_does_not_name_business"),
+    ("unknown", {"result": "live", "signals": {"closed_notice": False, "names_business": True, "phone_on_page": False, "moved_to_other_site": True}}, "unknown", "website_live_but_does_not_name_business"),
+    ("closed", {"result": "live", "signals": {"closed_notice": False, "names_business": True, "phone_on_page": True, "moved_to_other_site": False}}, "closed", "website_live_and_names_business"),
+    ("likely_open", {"result": "unreachable"}, "likely_open", None), ("likely_open", {"result": "page_missing"}, "likely_open", "website_page_missing")])
+def test_how_a_website_check_changes_the_status(status, check, want, reason):
+    v = verify.apply({"status": status, "reasons": ["record_matched"]}, check)
+    assert v["status"] == want and (reason is None or reason in v["reasons"])
+
+
+def test_dropped_place_is_not_revived_by_its_website():
+    live = {"result": "live", "signals": {"closed_notice": False, "names_business": True, "phone_on_page": False, "moved_to_other_site": False}}
+    assert verify.apply({"status": "unknown", "reasons": ["dropped_from_latest_release"]}, live)["status"] == "unknown"
+
+
+def test_broken_dns_is_not_read_as_a_dead_domain(monkeypatch):
+    def no_dns(*a, **k):
+        raise verify.socket.gaierror(verify.socket.EAI_NONAME, "nope")
+    monkeypatch.setattr(verify.socket, "getaddrinfo", no_dns)
+    monkeypatch.setattr(verify, "_dns", [0.0, True])
+    assert verify.fetch("https://some-shop.vn/")["result"] == "unreachable"
+    monkeypatch.setattr(verify, "_dns", [time.time(), True])       # lookups work, this one name does not exist
+    assert verify.fetch("https://some-shop.vn/")["result"] == "domain_gone"
+
+
+def test_a_site_that_was_down_is_retried_next_day(local, monkeypatch):
+    v = verify.Verifier(main.accounts, fetcher=lambda u, p: {"result": "unreachable"})
+    place = {"name": "X", "websites": ["https://down-shop.vn/"], "phones": []}
+    v.check(place)
+    assert v.check(place, live=False)["result"] == "unreachable"
+    main.accounts.db.execute("UPDATE checks SET at=at-2*86400 WHERE url='https://down-shop.vn/'")
+    assert v.check(place, live=False)["result"] == "not_checked"
