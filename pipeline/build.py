@@ -119,6 +119,11 @@ def tags(p):
     return " ".join(t)
 
 
+def name_key(name):
+    """Names in other scripts fold to nothing, so they are compared as written."""
+    return T.fold_name(name) or T.lower(name)
+
+
 J = lambda v: json.dumps(v, ensure_ascii=False, separators=(",", ":")) if v else None
 
 
@@ -169,7 +174,7 @@ def build(new, old, raw: Path, out: Path, sample):
     gone_rec, by_name = [], collections.defaultdict(list)
     for r, x, y, w, g in zip(gone.to_pylist(), gx, gy, gw, gr):
         p = record(r, x, y, w, g, bounds.prov_name)
-        by_name[T.fold_name(p["name"])].append(len(gone_rec))
+        by_name[name_key(p["name"])].append(len(gone_rec))
         gone_rec.append(p)
     del gone
     free()
@@ -212,10 +217,11 @@ def build(new, old, raw: Path, out: Path, sample):
                 spot(("province", p["province"], p["region"]), p)
             if w < 0:
                 # The source sometimes re-issues the same place under a new ID; that is not an opening.
-                for gi in by_name.get(T.fold_name(p["name"]), ()):
+                for gi in by_name.get(name_key(p["name"]), ()):
                     g = gone_rec[gi]
-                    if gi not in reissued and (T.distance_m(p["lat"], p["lng"], g["lat"], g["lng"]) < 150
-                                               or set(g["phones"]) & set(p["phones"])):
+                    d = T.distance_m(p["lat"], p["lng"], g["lat"], g["lng"])
+                    # Chains share one hotline nationwide, so a phone only links records that are also close.
+                    if gi not in reissued and (d < 150 or (d < 2000 and set(g["phones"]) & set(p["phones"]))):
                         reissued.add(gi)
                         db.execute("INSERT INTO aliases VALUES(?,?)", (g["id"], p["id"]))
                         break
@@ -265,7 +271,7 @@ def build(new, old, raw: Path, out: Path, sample):
       DROP TABLE vocab; CREATE INDEX terms_term ON terms(term, col);
       INSERT INTO fts(fts) VALUES('optimize');""")
     for k, v in {"release": new, "previous_release": old, "places": live, "dropped": n - live, "reissued": len(reissued),
-                 "country": "VN", "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}.items():
+                 "country": "VN", "cells": len(T.CELL), "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}.items():
         db.execute("INSERT INTO meta VALUES(?,?)", (k, str(v)))
     db.commit()
     db.execute("ANALYZE")

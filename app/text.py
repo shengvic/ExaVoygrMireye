@@ -106,7 +106,7 @@ def bare_area(folded: str) -> str:
 
 
 # Square grid cells, used as index tokens. Level -> cell size in degrees.
-CELL = {0: 0.2, 1: 0.05, 2: 0.0125, 3: 0.004}
+CELL = {0: 0.2, 1: 0.05, 2: 0.0125, 3: 0.004, 4: 1.0}
 
 
 def cell(level: int, lat: float, lng: float) -> str:
@@ -114,14 +114,18 @@ def cell(level: int, lat: float, lng: float) -> str:
     return f"g{level}a{int(math.floor(lat / k))}o{int(math.floor(lng / k))}"
 
 
-def cells_for_box(s: float, w: float, n: float, e: float, max_cells: int = 60) -> list[str] | None:
-    """Smallest cells that cover the box with at most max_cells tokens; None if the box is too big."""
-    for level in (3, 2, 1, 0):
+def cells_for_box(s: float, w: float, n: float, e: float, max_cells: int = 60, coarse: bool = False) -> list[str] | None:
+    """Smallest cells that cover the box with at most max_cells tokens; None if the box is too big.
+
+    Cells with a negative index are left out, since no indexed place has one: [] means nothing can match.
+    coarse adds the 1-degree level, which only datasets built with it carry.
+    """
+    for level in (3, 2, 1, 0) + ((4,) if coarse else ()):
         k = CELL[level]
         a0, a1 = math.floor(s / k), math.floor(n / k)
         o0, o1 = math.floor(w / k), math.floor(e / k)
         if (a1 - a0 + 1) * (o1 - o0 + 1) <= max_cells:
-            return [f"g{level}a{a}o{o}" for a in range(a0, a1 + 1) for o in range(o0, o1 + 1)]
+            return [f"g{level}a{a}o{o}" for a in range(max(a0, 0), a1 + 1) for o in range(max(o0, 0), o1 + 1)]
     return None
 
 

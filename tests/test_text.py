@@ -36,3 +36,9 @@ def test_cells_cover_the_box():
     for la, lo in ((10.77, 106.69), (10.79, 106.71), (10.78, 106.70)):
         assert T.cell(level, la, lo) in cells
     assert T.cells_for_box(8, 102, 23, 110) is None
+
+
+def test_cells_outside_the_indexed_area():
+    assert T.cells_for_box(40.6, -74.1, 40.8, -73.9) == []
+    assert all("-" not in c for c in T.cells_for_box(-0.01, 106, 0.01, 106.01))
+    assert T.cells_for_box(11.5, 107, 13.5, 109) is None and len(T.cells_for_box(11.5, 107, 13.5, 109, coarse=True)) == 9

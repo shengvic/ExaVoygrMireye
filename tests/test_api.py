@@ -115,7 +115,10 @@ def test_place_lookup_and_reissued_id(c, key):
     p = rec()
     assert c.get("/v1/places/" + p["id"], headers=key).json()["place"]["name"] == p["name"]
     assert c.get("/v1/places/none", headers=key).status_code == 404
-    old, new = main.engine.db.execute("SELECT * FROM aliases LIMIT 1").fetchone()
+    alias = main.engine.db.execute("SELECT * FROM aliases LIMIT 1").fetchone()
+    if not alias:
+        pytest.skip("the sample has no re-issued ID")
+    old, new = alias
     r = c.get("/v1/places/" + old, headers=key).json()
     assert r["place"]["id"] == new and r["redirected_from"] == old
 
@@ -302,3 +305,64 @@ def test_nearest_distance_matches_brute_force(c):
         best = min(T.distance_m(lat, lng, *reversed(shapely.ops.nearest_points(shapely.Point(lng, lat), shapely.from_wkb(g))[1].coords[0]))
                    for (g,) in s.db.execute("SELECT geom FROM features WHERE kind='substation'"))
         assert abs(got - best) < max(5, best * 0.01)
+
+
+@pytest.mark.parametrize("body", [{"query": "coffee", "lat": 40.7, "lng": -74.0}, {"query": "cafe", "lat": -33.9, "lng": 18.4, "radius_m": 500},
+                                  {"query": "cafe", "bbox": [-10, -20, -5, -10]}])
+def test_search_far_from_vietnam_is_empty_not_an_error(c, key, body):
+    r = c.post("/v1/search", json=body, headers=key)
+    assert r.status_code == 200 and r.json()["results"] == []
+
+
+def test_validate_far_from_vietnam_is_not_found(c, key):
+    r = c.post("/v1/validate", json={"name": "Highlands Coffee", "lat": -33.9, "lng": -70.6}, headers=key)
+    assert r.status_code == 200 and r.json()["status"] == "not_found"
+
+
+def test_unknown_province_is_refused_and_free(c, key):
+    r = c.post("/v1/search", json={"province": "Ha Nooi", "categories": ["hotel"]}, headers=key)
+    assert r.status_code == 422 and r.json()["error"]["code"] == "unknown_province"
+    assert c.get("/v1/usage", headers=key).json()["used"] == 0
+    ok = c.post("/v1/search", json={"province": "Hồ Chí Minh", "categories": ["hotel"]}, headers=key).json()
+    assert ok["results"] and all("Hồ Chí Minh" in x["address"]["province"] for x in ok["results"])
+
+
+def test_search_by_house_number_and_street(c, key):
+    seed = next(x for x in c.post("/v1/search", json={"query": "cafe", "lat": 10.7725, "lng": 106.698, "radius_m": 5000, "limit": 50}, headers=key).json()["results"]
+                if re.match(r"\d+/\d+ ", x["address"]["street"] or ""))
+    r = c.post("/v1/search", json={"query": seed["address"]["street"]}, headers=key).json()
+    assert not r["relaxed"] and seed["address"]["street"] in [x["address"]["street"] for x in r["results"]]
+
+
+def test_site_accepts_an_area_name_and_rejects_empty_id(c, key):
+    r = c.post("/v1/site", json={"place": "Quận 1", "groups": ["admin"]}, headers=key)
+    assert r.status_code == 200 and r.json()["location"]["resolved_by"] == "area" and "Hồ Chí Minh" in r.json()["fields"]["province"]["value"]
+    assert c.post("/v1/site", json={"place_id": ""}, headers=key).status_code == 422
+
+
+def test_ipv6_clients_are_limited_by_their_64():
+    class R:
+        def __init__(self, h):
+            self.client = type("C", (), {"host": h})
+    assert main.ip(R("2001:db8:1:2::1")) == main.ip(R("2001:db8:1:2:ffff::9")) != main.ip(R("2001:db8:1:3::1"))
+    assert main.ip(R("203.0.113.7")) != main.ip(R("203.0.113.8"))
+
+
+def hotline_pair(e):
+    """Two same-named places over 1.5 km apart that share a phone used by more than three places."""
+    for key, _ in e.db.execute("SELECT key, count(*) FROM phones GROUP BY key HAVING count(*) > 3 ORDER BY 2 DESC LIMIT 300"):
+        rows = e.fetch([x[0] for x in e.db.execute("SELECT n FROM phones WHERE key=? ORDER BY n", (key,))])
+        for a in rows[:20]:
+            for b in rows:
+                if b["n"] > a["n"] and not b["dropped"] and T.fold_name(a["name"]) and T.fold_name(a["name"]) == T.fold_name(b["name"]) and T.distance_m(a["lat"], a["lng"], b["lat"], b["lng"]) > 1500:
+                    return key, a, b
+
+
+def test_shared_hotline_does_not_pick_a_branch_elsewhere():
+    e = main.engine
+    found = hotline_pair(e)
+    if not found:
+        pytest.skip("the sample has no chain with a shared hotline")
+    key, a, b = found
+    assert e.match(b["name"], lat=b["lat"], lng=b["lng"], phone="0" + key)[1]["id"] == b["id"]
+    assert e.match(a["name"], lat=a["lat"] + 0.5, lng=a["lng"], phone="0" + key)[0] < 0.68

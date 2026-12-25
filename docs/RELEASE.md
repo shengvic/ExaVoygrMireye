@@ -1,4 +1,4 @@
-# Release report: v1.1.0
+# Release report: v1.1.1
 
 v1.1 adds site facts (`/v1/site`, `describe_site`). A2 to A6 were measured on v1.0 with the same place data and search code; the rest was rerun on v1.1.
 
@@ -29,7 +29,25 @@ and 16 GB RAM, with the load generator on the same machine.
 | O3 | Attribution shown | Pass | Footer and playground |
 | O4 | Public HTTPS deployment | **Not done** | No hosting account or domain available |
 
-Tests: 85 pass.
+Tests: 95 (94 pass; one is skipped because the 2% sample has no re-issued ID, and that lookup was checked on the full dataset).
+
+## v1.1.1: code review fixes
+
+A review found ten problems; all are fixed, with tests. After the fixes the accuracy evals are unchanged (97.0%, 93.2%, 95.8%, 3.2%),
+intents are 40 of 40 and 24 of 25, site facts 13 of 13, and load p95 is 100 ms search, 152 ms validate, 73 ms site (uvicorn outside Docker).
+
+| Problem | Fix |
+|---|---|
+| Negative coordinates caused a 500 | Returns no results |
+| Empty `place_id` on `/v1/site` caused a 500 | Refused with 422 |
+| `/v1/site` refused city, district and ward names | Uses the area's centre and says so |
+| Unknown `province` was ignored and charged | Refused with 422 `unknown_province`, free |
+| Street-address queries missed places | Address terms follow the address index: house numbers such as 106/5, street words |
+| A chain's shared hotline could match the wrong branch | A number shared by more than three places no longer counts as location evidence |
+| Re-issued IDs were linked through a shared hotline, or between names in other scripts | A phone links records only within 2 km. Linked IDs fell from 2,730 to 1,280; `added` and `removed` rose by 1,450 each |
+| Shapes that start outside the map box were dropped | Loaded by overlap and clipped |
+| IPv6 clients could dodge anonymous limits | Limited per /64 |
+| Very large `bbox` searches saw only the top nationwide candidates | A 1-degree cell level is indexed. Not reproduced before the fix |
 
 ## What these numbers do not say
 

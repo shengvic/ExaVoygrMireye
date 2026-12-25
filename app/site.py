@@ -135,7 +135,7 @@ class Site:
             dla, dlo = 500 / 111320, 500 / (111320 * math.cos(math.radians(lat)))
             cells = T.cells_for_box(lat - dla, lng - dlo, lat + dla, lng + dlo)
             count, total = {}, 0
-            for la, lo, path in self.engine.db.execute(
+            for la, lo, path in () if not cells else self.engine.db.execute(
                     "SELECT lat,lng,path FROM places WHERE n IN (SELECT rowid FROM fts WHERE fts MATCH ? AND rowid<=?)", (f"tag:({' OR '.join(cells)})", self.engine.total)):
                 if T.distance_m(lat, lng, la, lo) <= 500:
                     total += 1

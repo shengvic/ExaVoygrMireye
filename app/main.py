@@ -1,6 +1,7 @@
 """HTTP API, MCP endpoint and website."""
 import csv
 import hashlib
+import ipaddress
 import io
 import json
 import logging
@@ -22,11 +23,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from starlette.exceptions import HTTPException
 
 from .accounts import ANON_BURST, ANON_RATE, FREE_CREDITS, Accounts, Refused
-from .engine import Engine
+from .engine import Engine, UnknownProvince
 from .site import GROUPS, Site
 from .tiles import Tiles
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get("TOADO_DATA", ROOT / "data"))
 PLACES = Path(os.environ.get("TOADO_PLACES", DATA / "places.db"))
@@ -200,7 +201,7 @@ class SiteIn(Strict):
     lat: Lat | None = None
     lng: Lng | None = None
     place: str | None = Field(None, min_length=1, max_length=200, description="A landmark or place name, instead of lat/lng.", examples=["chợ Bến Thành"])
-    place_id: str | None = Field(None, max_length=60)
+    place_id: str | None = Field(None, min_length=1, max_length=60)
     groups: list[Literal[GROUPS]] | None = Field(None, min_length=1, max_length=len(GROUPS), description="Leave out for all.")
 
     @model_validator(mode="after")
@@ -222,7 +223,14 @@ class KeyIn(Strict):
 
 # ---------- auth ----------
 def ip(request):
-    return hashlib.sha256((request.client.host if request.client else "?").encode()).hexdigest()[:20]
+    host = request.client.host if request.client else "?"
+    try:
+        a = ipaddress.ip_address(host)
+        if a.version == 6 and not a.ipv4_mapped:     # one subscriber holds a whole /64
+            host = str(ipaddress.ip_network(f"{host}/64", strict=False).network_address)
+    except ValueError:
+        pass
+    return hashlib.sha256(host.encode()).hexdigest()[:20]
 
 
 def need_key(x_api_key: Annotated[str | None, Header(description="Your API key.")] = None, authorization: Annotated[str | None, Header(include_in_schema=False)] = None):
@@ -262,7 +270,7 @@ def record(b):
 # ---------- API ----------
 @app.post("/v1/search", tags=["places"], summary="Search places in plain language")
 def search(b: SearchIn, key: Key, request: Request):
-    return stamp(request, paid(key, lambda: engine.search(**b.model_dump())))
+    return stamp(request, paid(key, lambda: do_search(b)))
 
 
 @app.post("/v1/validate", tags=["places"], summary="Check a business record against known places")
@@ -283,8 +291,16 @@ def place(place_id: str, key: Key, request: Request):
     return stamp(request, {"place": engine.public(r), "redirected_from": place_id if r["id"] != place_id else None})
 
 
+def do_search(b):
+    try:
+        return engine.search(**b.model_dump())
+    except UnknownProvince:
+        raise Refused(422, "unknown_province", "This province is not recognised. Use a current or former province name, such as Hà Nội or Bình Dương.")
+
+
 def site_report(b):
-    if b.place_id:
+    area = None
+    if b.place_id is not None:
         hit, how = engine.by_id(b.place_id), "place_id"
         if not hit:
             raise Refused(404, "place_not_found", "No place has this ID.")
@@ -294,14 +310,17 @@ def site_report(b):
         if (not hit or fit < 0.6) and p.get("split"):
             hit, fit = engine.landmark(*p["split"])
         how = "name"
-        if not hit or fit < 0.6:
+        if (not hit or fit < 0.6) and p["area"] and not p["near"]:
+            hit, area, how = None, p["area"], "area"       # a city, district or ward: use its centre
+        elif not hit or fit < 0.6:
             raise Refused(404, "place_not_found", "No well-matching landmark. Try a fuller name, or find the place with /v1/search and send its place_id.")
     else:
         hit, how = None, "coordinates"
-    lat, lng = (hit["lat"], hit["lng"]) if hit else (b.lat, b.lng)
+    lat, lng = (hit["lat"], hit["lng"]) if hit else (area["lat"], area["lng"]) if area else (b.lat, b.lng)
     if not sites.covered(lat, lng):
         raise Refused(422, "outside_coverage", "There is no site data here. Coverage is mainland Vietnam and its nearby islands.")
-    return {"location": {"lat": lat, "lng": lng, "resolved_by": how, "place": {"id": hit["id"], "name": hit["name"]} if hit else None}, "fields": sites.report(lat, lng, b.groups)}
+    return {"location": {"lat": lat, "lng": lng, "resolved_by": how, "place": {"id": hit["id"], "name": hit["name"]} if hit else None,
+                         **({"area": area["name"], "note": "Centre of the places in this area, not an official centre."} if area else {})}, "fields": sites.report(lat, lng, b.groups)}
 
 
 @app.post("/v1/site", tags=["places"], summary="What is physically at and around a point")
@@ -460,7 +479,7 @@ Anon = Annotated[None, Depends(anon)]
 
 @app.post("/demo/search", include_in_schema=False)
 def demo_search(b: SearchIn, _: Anon, request: Request):
-    return stamp(request, engine.search(**b.model_dump()))
+    return stamp(request, do_search(b))
 
 
 @app.post("/demo/validate", include_in_schema=False)
@@ -494,7 +513,7 @@ def schema(m):
 
 TOOLS = {
     "search_places": (SearchIn, "Search places in Vietnam in plain Vietnamese or English, e.g. 'nhà thuốc quận 3' or 'coffee near Ben Thanh market'. Returns name, address, phone, website, coordinates and how the query was understood.",
-                      lambda b: engine.search(**b.model_dump()), None),
+                      lambda b: do_search(b), None),
     "validate_place": (Record, "Check whether a Vietnamese business record matches a known place. status is likely_open, closed, unknown or not_found. not_found does not prove the business does not exist.",
                        lambda b: engine.validate(**record(b)), None),
     "enrich_place": (EnrichIn, "Fill in phone, website, email, socials, category, coordinates and address for a Vietnamese business record. Lists what is missing instead of guessing.",

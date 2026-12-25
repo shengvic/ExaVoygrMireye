@@ -120,7 +120,7 @@ def build(release, bbox, raw: Path, out: Path):
     zb = zone.bounds
     for name in ("water", "infrastructure", "land_use"):
         t = layer(release, name, ["geometry", "names", "subtype", "class", "sources", "source_tags"], zb)
-        geo = shapely.from_wkb(t["geometry"].to_numpy(zero_copy_only=False))
+        geo = shapely.clip_by_rect(shapely.from_wkb(t["geometry"].to_numpy(zero_copy_only=False)), *zb)     # seas reach far outside
         keep = shapely.intersects(zone, geo)
         for i, r in enumerate(t.drop(["geometry"]).to_pylist()):
             if not keep[i]:

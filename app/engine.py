@@ -41,12 +41,21 @@ def _phrases():
     return accented, folded
 
 
+class UnknownProvince(ValueError):
+    pass
+
+
+STREET_WORDS = {"duong", "pho", "d", "street", "st"}
+HOUSE = re.compile(r"\d+[a-z]?(?:x\d+[a-z]?)+")
+
+
 class Engine:
     def __init__(self, path):
         self.path = str(path)
         self.local = threading.local()
         self.meta = dict(self.db.execute("SELECT key,value FROM meta"))
         self.total = int(self.meta["places"])
+        self.coarse = int(self.meta.get("cells", 4)) > 4      # datasets built before the 1-degree cells lack them
         self.areas = {}
         for r in self.db.execute("SELECT key,name,kind,province,tag,lat,lng,radius,places FROM areas ORDER BY places DESC"):
             a = dict(zip(("key", "name", "kind", "province", "tag", "lat", "lng", "radius", "places"), r))
@@ -343,10 +352,12 @@ class Engine:
         cats = list(categories or p["categories"])
         center = (lat, lng) if lat is not None else None
         strict = radius_m is not None and center is not None
-        center_label, area = None, p["area"]
+        center_label, area, prov = None, p["area"], None
         if province:
-            a = self._area(T.fold_address(province).split())
-            area = a if a and a["kind"] in ("province", "former_province") else area
+            prov = self._area(T.fold_address(province).split())
+            if not prov or prov["kind"] not in ("province", "former_province"):
+                raise UnknownProvince(province)
+            area = prov
         if p["near"] and center is None:
             # "chợ Bến Thành" is one name, "Landmark 81 Bình Thạnh" is a name plus an area: prefer whichever fits a real name better.
             lm, fit = self.landmark(p["near"], area)
@@ -356,7 +367,7 @@ class Engine:
                     lm = lm2
             if lm:
                 center, center_label = (lm["lat"], lm["lng"]), {"id": lm["id"], "name": lm["name"]}
-                area = None
+                area = prov if prov and prov["tag"] else None      # an explicit province filter still holds
             else:
                 warnings.append(f"Landmark not recognised: {p.get('near_raw', p['near'])}")
                 p["text"] = (p["text"] + " " + p["near"]).strip()
@@ -385,6 +396,22 @@ class Engine:
         elif p["dish"]:
             cat_expr = f"tag:(c{T.slug(FOOD)})"
 
+        # The address index joins house numbers ("106/5" is "106x5") and drops street words, so address terms follow it.
+        in_addr = T.fold_address(query or "").split()
+        houses = [h.split("x") for h in in_addr if HOUSE.fullmatch(h)]
+        dish_words = (p["dish"] or "").split()
+        terms, i = [], 0        # (expression, rare enough to keep when relaxing)
+        while i < len(words):
+            w = words[i]
+            h = next((h for h in houses if words[i:i + len(h)] == h), None)
+            if h:
+                terms.append((f"(addr:{'x'.join(h)} OR ({' AND '.join('name:' + x for x in h)}))", True))
+                i += len(h)
+                continue
+            if not (w in STREET_WORDS and w not in in_addr and len(words) > 1 and w not in dish_words):
+                terms.append((f"({self._tok('name', w)} OR addr:{w})", self.idf(w) > 3))
+            i += 1
+
         def run(r, any_word):
             expr = list(base)
             b = box
@@ -396,15 +423,16 @@ class Engine:
                 if b[0] > b[2] or b[1] > b[3]:
                     return []
             if b:
-                cells = T.cells_for_box(*b)
+                cells = T.cells_for_box(*b, coarse=self.coarse)
+                if cells == []:
+                    return []       # wholly outside the indexed area
                 if cells:
                     expr.append("tag:(" + " OR ".join(cells) + ")")
-            if words:
-                ws = [w for w in words if any_word is False or self.idf(w) > 3] or words
+            if terms:
                 if any_word:
-                    expr.append("(" + " OR ".join(f"{self._tok('name', w)} OR addr:{w}" for w in ws) + ")")
+                    expr.append("(" + " OR ".join(e for e, rare in terms if rare or not any(x[1] for x in terms)) + ")")
                 else:
-                    expr += [f"({self._tok('name', w)} OR addr:{w})" for w in ws]
+                    expr += [e for e, _ in terms]
             if cat_expr and not (any_word and words and not p["dish"]):
                 expr.append(cat_expr)
             got = []
@@ -534,8 +562,9 @@ class Engine:
         cand = {}
         pk = T.phone_key(phone) if phone else None
         if pk:
-            for r in self.fetch([x[0] for x in self.db.execute("SELECT n FROM phones WHERE key=? LIMIT 50", (pk,))], MATCH_COLS):
+            for r in self.fetch([x[0] for x in self.db.execute("SELECT n FROM phones WHERE key=? ORDER BY n LIMIT 200", (pk,))], MATCH_COLS):
                 cand[r["n"]] = r
+        hotline = len(cand) > 3      # a number shared by many places proves the brand, not the branch
         fa = T.fold_address(address) if address else ""
         area, street_part = None, []
         if fa:
@@ -548,7 +577,8 @@ class Engine:
         if any_name:
             if lat is not None:
                 cells = T.cells_for_box(lat - 0.006, lng - 0.006, lat + 0.006, lng + 0.006)
-                exprs.append((f"{any_name} AND tag:({' OR '.join(cells)})", 400))
+                if cells:
+                    exprs.append((f"{any_name} AND tag:({' OR '.join(cells)})", 400))
             if area and area["tag"]:
                 exprs += [(f"{all_name} AND tag:{area['tag']}", 200), (f"{two} AND tag:{area['tag']}", 300)]
             if fa:
@@ -586,8 +616,10 @@ class Engine:
             if phone:
                 det["phone"] = bool(same_phone)
             place = max(loc) if loc else 0
-            if same_phone:
+            if same_phone and not hotline:
                 place = max(place, 0.95)
+            elif same_phone and not loc:
+                place = 0.6
             score = 0.62 * ns + 0.38 * place
             if place < 0.3:      # same name somewhere else is a different branch
                 score = min(score, 0.5)

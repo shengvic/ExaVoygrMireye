@@ -32,8 +32,9 @@ def s3():
 def bbox_filter(box):
     x0, y0, x1, y1 = box
     f = pc.field
-    return ((f("bbox", "xmin") >= x0) & (f("bbox", "xmin") <= x1)
-            & (f("bbox", "ymin") >= y0) & (f("bbox", "ymin") <= y1))
+    # Anything that overlaps the box, including shapes that start outside it.
+    return ((f("bbox", "xmin") <= x1) & (f("bbox", "xmax") >= x0)
+            & (f("bbox", "ymin") <= y1) & (f("bbox", "ymax") >= y0))
 
 
 def run(release, country, what, out: Path):
